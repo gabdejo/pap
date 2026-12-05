@@ -205,12 +205,16 @@ def validate_version(effective_from, method: str, change_type: str, reason,
     sum 1 (60/30/10 == 0.6/0.3/0.1 is accepted; anything that sums to
     neither 1 nor 100 is a typo, not a convention).
 
-    constituents: [{'label', 'series_id', 'weight', 'fx_series_id'?}]
+    constituents: [{'label', 'series_id', 'weight', 'fx_series_id'?,
+                    'fx_divisor_series_id'?}] - the conversion factor is
+    level(fx_series_id) / level(fx_divisor_series_id), a missing side
+    read as 1.
 
     Refuses, naming the problem: a blank reason, an unknown method or
     change_type, a rebalance frequency without fixed weights or fixed
     weights without one, a future effective date, an empty basket, a
-    blank label, a non-positive weight, a repeated series.
+    blank label, a non-positive weight, a repeated series, a conversion
+    that multiplies and divides by the same series.
     """
     reason = str(reason or "")
     if not reason.strip():
@@ -260,8 +264,14 @@ def validate_version(effective_from, method: str, change_type: str, reason,
         seen.add(series_id)
         fx = c.get("fx_series_id")
         fx_series_id = int(fx) if fx not in (None, "") else None
+        div = c.get("fx_divisor_series_id")
+        fx_divisor_series_id = int(div) if div not in (None, "") else None
+        if fx_series_id is not None and fx_series_id == fx_divisor_series_id:
+            raise ValueError(
+                f"The conversion of '{label}' multiplies and divides by the same series.")
         cleaned.append({"label": label, "series_id": series_id, "weight": weight,
-                        "fx_series_id": fx_series_id})
+                        "fx_series_id": fx_series_id,
+                        "fx_divisor_series_id": fx_divisor_series_id})
         total += weight
 
     if not (abs(total - 1.0) < 1e-6 or abs(total - 100.0) < 1e-4):
@@ -321,6 +331,8 @@ def add_version(conn, portfolio_id: int, *, effective_from, method: str,
         legs = [(c["series_id"], c["label"])]
         if c["fx_series_id"] is not None:
             legs.append((c["fx_series_id"], f"FX of {c['label']}"))
+        if c["fx_divisor_series_id"] is not None:
+            legs.append((c["fx_divisor_series_id"], f"FX divisor of {c['label']}"))
         for series_id, name in legs:
             if own is not None and series_id == own:
                 raise ValueError(
@@ -345,10 +357,11 @@ def add_version(conn, portfolio_id: int, *, effective_from, method: str,
         cur.execute(
             """
             INSERT INTO benchmark_constituent
-                (version_id, series_id, label, weight, fx_series_id)
-            VALUES (%s, %s, %s, %s, %s)
+                (version_id, series_id, label, weight, fx_series_id, fx_divisor_series_id)
+            VALUES (%s, %s, %s, %s, %s, %s)
             """,
-            (version_id, c["series_id"], c["label"], c["weight"], c["fx_series_id"]))
+            (version_id, c["series_id"], c["label"], c["weight"], c["fx_series_id"],
+             c["fx_divisor_series_id"]))
     logger.info(
         f"{bench['procode']}: version {version_id} ({v['change_type']}, {v['method']}) "
         f"effective {v['effective_from']} with {len(v['constituents'])} constituent(s).")
@@ -394,15 +407,22 @@ def governing_versions(conn, portfolio_id: int) -> list[dict]:
 
 
 def constituents(conn, version_id: int) -> list[dict]:
-    """The basket of one version, with the entity behind each series."""
+    """The basket of one version, with the entity behind each series and
+    the procode of each side of the conversion (None when not used)."""
     cur = conn.cursor()
     cur.execute(
         """
         SELECT c.version_id, c.series_id, c.label, c.weight, c.fx_series_id,
-               sr.entity_id, e.procode, sr.field, sr.source
+               c.fx_divisor_series_id,
+               sr.entity_id, e.procode, sr.field, sr.source,
+               fe.procode AS fx_procode, de.procode AS fx_divisor_procode
         FROM benchmark_constituent c
         JOIN series_registry sr ON sr.series_id = c.series_id
         JOIN dim_entity e ON e.entity_id = sr.entity_id
+        LEFT JOIN series_registry fs ON fs.series_id = c.fx_series_id
+        LEFT JOIN dim_entity fe ON fe.entity_id = fs.entity_id
+        LEFT JOIN series_registry dsr ON dsr.series_id = c.fx_divisor_series_id
+        LEFT JOIN dim_entity de ON de.entity_id = dsr.entity_id
         WHERE c.version_id = %s
         ORDER BY c.label
         """,
@@ -462,7 +482,8 @@ def define(conn, spec: dict) -> dict:
                    "change_type", "reason", "support_doc"?, "recorded_by"?,
                    "supersedes_version_id"?,
                    "constituents": [{"label", "series": <ref>, "weight",
-                                     "fx_series"?: <ref>}]}}
+                                     "fx_series"?: <ref>,
+                                     "fx_divisor_series"?: <ref>}]}}
     where <ref> is a series_id or {"procode", "field"?, "source"}.
     Returns {'portfolio_id', 'version_id', ...benchmark row}.
     """
@@ -474,11 +495,14 @@ def define(conn, spec: dict) -> dict:
     constituents = []
     for c in version.get("constituents") or []:
         fx = c.get("fx_series")
+        div = c.get("fx_divisor_series")
         constituents.append({
             "label": c.get("label"),
             "series_id": resolve_series_id(conn, c.get("series")),
             "weight": c.get("weight"),
             "fx_series_id": resolve_series_id(conn, fx) if fx not in (None, "") else None,
+            "fx_divisor_series_id": (resolve_series_id(conn, div)
+                                     if div not in (None, "") else None),
         })
     version_id = add_version(
         conn, bench["portfolio_id"],

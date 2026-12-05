@@ -64,7 +64,7 @@ def test_a_window_too_short_gives_no_figure_rather_than_a_noisy_one():
     assert out["observations"] == MIN_RISK_OBSERVATIONS - 1
 
 
-def test_the_windows_table_carries_tracking_error_from_three_months_on(monkeypatch):
+def test_the_windows_table_carries_tracking_error_in_every_multi_day_window(monkeypatch):
     from web.api.services import benchmarks as svc
 
     rng = np.random.default_rng(3)
@@ -78,13 +78,108 @@ def test_the_windows_table_carries_tracking_error_from_three_months_on(monkeypat
         {"series_id": 1, "date": [d for d in days if a <= d <= b],
          "price": [fund[d] for d in days if a <= d <= b]}))
     t = days[-1]
-    ref = {"t": t, "year": dt.date(2025, 12, 31), "m3": t - dt.timedelta(days=91),
-           "fy": t - dt.timedelta(days=5), "m12": None}
-    keys = ["d0", "mtd", "m3", "ytd", "fy", "m12"]
+    ref = {"t": t, "t1": days[-2], "t5": days[-6], "year": dt.date(2025, 12, 31),
+           "month": days[-11], "month1": days[-31], "month2": days[-32],
+           "m3": t - dt.timedelta(days=91), "fy": t - dt.timedelta(days=5), "m12": None}
+    keys = ["d0", "d5", "mtd", "m1", "m2", "m3", "ytd", "fy", "m12"]
     te, ir = svc._risk_rows("X", [{"series_id": 1}], ref, keys)
     assert te["kind"] == "te" and ir["kind"] == "ir"
-    # YTD reads its base from the year's last close; short or missing windows stay empty.
+    # YTD reads its base from the year's last close.
     assert te["values"]["ytd"] > 0 and te["values"]["m3"] > 0
     assert ir["values"]["ytd"] is not None
-    assert te["values"]["fy"] is None and te["values"]["m12"] is None
-    assert te["values"]["d0"] is None and te["values"]["mtd"] is None
+
+    # 5D: the five returns between t5 and t, annualized by the days they span.
+    def expected(a, b):
+        f = np.log(fund[(fund.index >= a) & (fund.index <= b)]).diff().iloc[1:]
+        x = np.log(bench[(bench.index >= a) & (bench.index <= b)]).diff().iloc[1:]
+        return float((f - x).std(ddof=1) * np.sqrt(len(x) / ((b - a).days / 365.25)))
+
+    assert te["values"]["d5"] == pytest.approx(expected(days[-6], t))
+    assert te["values"]["mtd"] == pytest.approx(expected(days[-11], t))
+    # A closed month runs between its own two closes, not to the control date.
+    assert te["values"]["m1"] == pytest.approx(expected(days[-31], days[-11]))
+    assert ir["values"]["d5"] is not None
+    # One return (m2 here), a single-day column or a missing base: no figure.
+    assert te["values"]["m2"] is None and te["values"]["d0"] is None
+    assert te["values"]["m12"] is None
+
+
+def test_a_window_one_series_does_not_cover_gets_no_figure(monkeypatch):
+    from web.api.services import benchmarks as svc
+
+    rng = np.random.default_rng(5)
+    r_b = rng.normal(0.0, 0.01, 300)
+    bench = _levels(r_b, dt.date(2026, 2, 1))                # the index is born here
+    fund = _levels(rng.normal(0.0, 0.01, 800), dt.date(2024, 10, 1))
+    monkeypatch.setattr(svc, "levels", lambda procode, a=None, b=None: pd.DataFrame(
+        {"date": [d for d in bench.index if a <= d <= b],
+         "level": [bench[d] for d in bench.index if a <= d <= b]}))
+    monkeypatch.setattr(svc.spp, "_prices", lambda series, a=None, b=None: pd.DataFrame(
+        {"series_id": 1, "date": [d for d in fund.index if a <= d <= b],
+         "price": [fund[d] for d in fund.index if a <= d <= b]}))
+    t = min(bench.index[-1], fund.index[-1])
+    ref = {"t": t, "m3": t - dt.timedelta(days=91), "year": dt.date(2025, 12, 31),
+           "m12": t - dt.timedelta(days=365), "a3": t - dt.timedelta(days=1096)}
+    te, ir = svc._risk_rows("X", [{"series_id": 1}], ref, ["m3", "ytd", "m12", "a3"])
+    assert te["values"]["m3"] > 0 and ir["values"]["m3"] is not None
+    # The index has no level by these bases (the fund lacks the 3Y one too).
+    for k in ("ytd", "m12", "a3"):
+        assert te["values"][k] is None and ir["values"][k] is None
+
+
+def test_the_rolling_tracking_error_ends_on_the_figure_of_its_last_window():
+    from web.api.services.benchmarks import rolling_tracking_error
+
+    rng = np.random.default_rng(7)
+    r_b = rng.normal(0.0, 0.01, 120)
+    bench = _levels(r_b)
+    fund = _levels(r_b + rng.normal(0.0, 0.003, 120))
+    line = rolling_tracking_error(bench, fund, 30)
+    days = list(bench.index)
+    # 120 returns, windows of 30: one figure per date from the 30th return on.
+    assert len(line) == 91 and line.index[0] == days[30] and line.index[-1] == days[-1]
+    last = risk_metrics(bench[bench.index >= days[-31]], fund[fund.index >= days[-31]])
+    assert line.iloc[-1] == pytest.approx(last["tracking_error"])
+    mid = risk_metrics(bench[(bench.index >= days[20]) & (bench.index <= days[50])],
+                       fund[(fund.index >= days[20]) & (fund.index <= days[50])])
+    assert line[days[50]] == pytest.approx(mid["tracking_error"])
+
+
+def test_the_rolling_tracking_error_needs_a_whole_window_on_common_dates():
+    from web.api.services.benchmarks import rolling_tracking_error
+
+    r = np.tile([0.01, -0.01], 20)
+    bench = _levels(r)
+    assert rolling_tracking_error(bench, _levels(r), 40).empty is False
+    assert rolling_tracking_error(bench, _levels(r), 41).empty
+    # The fund quotes every other day: 20 common returns only.
+    assert rolling_tracking_error(bench, _levels(r).iloc[::2], 30).empty
+
+
+def test_the_rolling_alpha_is_the_difference_of_the_two_window_returns():
+    from web.api.services.benchmarks import rolling_alpha_series
+
+    rng = np.random.default_rng(11)
+    fund = _levels(rng.normal(0.0005, 0.01, 80))
+    ref = _levels(rng.normal(0.0, 0.01, 80))
+    line = rolling_alpha_series(fund, ref, 20)
+    days = list(fund.index)
+    assert len(line) == 61 and line.index[0] == days[20] and line.index[-1] == days[-1]
+    expected = (fund[days[-1]] / fund[days[-21]] - 1) - (ref[days[-1]] / ref[days[-21]] - 1)
+    assert line.iloc[-1] == pytest.approx(expected)
+    # Same series on both sides: no alpha. Fewer common dates than the window: nothing.
+    assert rolling_alpha_series(fund, fund, 20).abs().max() == pytest.approx(0.0, abs=1e-12)
+    assert rolling_alpha_series(fund, ref.iloc[::5], 20).empty
+
+
+def test_the_distribution_places_the_last_value_in_standard_deviations():
+    from web.api.services.benchmarks import distribution
+
+    values = pd.Series([0.0, 0.01, 0.02, 0.03, 0.04])
+    out = distribution(values)
+    assert out["count"] == 5 and out["mean"] == pytest.approx(0.02)
+    assert out["std"] == pytest.approx(float(np.std(values, ddof=1)))
+    assert out["z"] == pytest.approx((0.04 - 0.02) / out["std"])
+    assert out["percentile"] == pytest.approx(1.0)
+    assert distribution(pd.Series([0.01, 0.01]))["z"] is None       # no dispersion
+    assert distribution(pd.Series(dtype=float))["last"] is None
