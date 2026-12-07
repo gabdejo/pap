@@ -127,7 +127,8 @@ def benchmark_weights(conn, portfolio_id: int, as_of: date) -> tuple[dict, dict]
     cur = conn.cursor()
     cur.execute(
         """
-        SELECT m.entity_id, m.weight, bc.series_id, bc.fx_series_id, sr.field
+        SELECT m.entity_id, m.weight, bc.series_id, bc.fx_series_id,
+               bc.fx_divisor_series_id, bc.label, sr.field
         FROM vw_positions_model_current m
         JOIN benchmark_constituent bc ON bc.version_id = m.version_id
         JOIN series_registry sr
@@ -141,6 +142,13 @@ def benchmark_weights(conn, portfolio_id: int, as_of: date) -> tuple[dict, dict]
             f"Materialize it (scripts/run_benchmark.py).")
     weights, legs = {}, {}
     for r in rows:
+        # A leg carries one FX series whose return is ADDED. A conversion
+        # with a divisor (1 / rate, a ratio of two series) is not that, and
+        # reading only fx_series_id would price the wrong currency leg.
+        if r["fx_divisor_series_id"] is not None:
+            raise ValueError(
+                f"benchmark {portfolio_id}: constituent '{r['label']}' converts with a "
+                f"divisor series, which the tracking error does not model yet.")
         key = str(r["entity_id"])
         weights[key] = weights.get(key, 0.0) + float(r["weight"])
         legs[key] = {

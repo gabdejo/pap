@@ -23,7 +23,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from web.api.routes import (benchmarks, contribution, formats, portfolios,
+from web.api.routes import (benchmarks, contribution, factsheets, formats, portfolios,
                             positions, prices, risk, securities, spp, spp_write,
                             status, tasks)
 
@@ -49,6 +49,7 @@ app.include_router(contribution.router)
 app.include_router(spp.router)
 app.include_router(spp_write.router)
 app.include_router(benchmarks.router)
+app.include_router(factsheets.router)
 app.include_router(risk.router)
 app.include_router(formats.router)
 app.include_router(tasks.router)

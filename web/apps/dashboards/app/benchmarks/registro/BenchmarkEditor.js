@@ -17,11 +17,16 @@
 // model series themselves. A Bloomberg ticker the pipelines do not carry
 // yet is registered from here too, in a folded block under the search.
 //
-// Rebalancing is MANUAL: the weights a version declares are struck at its
-// effective date and hold until the operator declares the next version -
-// that new version IS the rebalance. In the analytics module this is the
-// buy_and_hold method; fixed_weights (periodic re-strike) is not offered
-// here, though a version carrying it still renders in the history.
+// Rebalancing is the operator's choice, per version:
+//   Manual  the weights a version declares are struck at its effective date
+//           and drift with prices until the next version - that new version
+//           IS the rebalance (buy_and_hold in the analytics module).
+//   Daily   the weights are restored every day, so each day's return is the
+//           weighted sum of the constituents' returns (fixed_weights with a
+//           daily frequency).
+// The other frequencies of fixed_weights (monthly, quarterly, annual) are
+// not offered here, though a version carrying one still renders in the
+// history.
 // ---------------------------------------------------------------------------
 'use client';
 
@@ -34,9 +39,14 @@ import useShowAll from '../../../components/useShowAll';
 import { apiGet, apiSend } from '../../../lib/api';
 import { apiUrl, fDate, fTime, nInt, todayLocal } from '../../../lib/spp';
 
-const METHOD = 'buy_and_hold';
+// What the editor's "Rebalancing" choice saves as the version's method.
+const REBALANCING = {
+  manual: { method: 'buy_and_hold', rebalance_frequency: null },
+  daily: { method: 'fixed_weights', rebalance_frequency: 'daily' },
+};
+const rebalancingOf = (v) => (v?.method === 'fixed_weights' && v?.rebalance_frequency === 'daily' ? 'daily' : 'manual');
 // For reading the history: a version may carry a method or a frequency
-// this editor no longer offers.
+// this editor does not offer.
 const METHOD_LABELS = {
   buy_and_hold: 'Manual rebalancing', fixed_weights: 'Fixed weights (periodic rebalancing)', heuristic: 'Heuristic',
 };
@@ -64,6 +74,154 @@ function Report({ rows }) {
 }
 
 const pctOf = (w) => `${(w * 100).toLocaleString('es-PE', { maximumFractionDigits: 2 })} %`;
+
+// How a stored constituent converts, as text: " × USDPEN", " ÷ USDPEN",
+// " × ACWI ÷ QQQ"; empty when it does not.
+export const conversionOf = (c) => (
+  (c.fx_series_id ? ` × ${c.fx_procode || 'FX'}` : '')
+  + (c.fx_divisor_series_id ? ` ÷ ${c.fx_divisor_procode || 'FX'}` : ''));
+
+const px = (v) => (v == null ? '—'
+  : v.toLocaleString('es-PE', { minimumFractionDigits: 2, maximumFractionDigits: 4 }));
+
+// The basket in the editor, priced before it is saved: the series it
+// draws from with their conversions, then the index they chain into, day
+// by day. Each constituent cell is the converted price over how it was
+// reached (raw price and factor) and its weight that day.
+function BasketPreview({ preview, empty }) {
+  return (
+    <div className="bm-preview">
+      <div className="panel-title">Basket preview</div>
+      {empty ? (
+        <p className="page-sub dim">Add series to the basket to see them here, with their
+          conversions and the index they build.</p>
+      ) : !preview ? <div className="loading">Loading…</div> : (
+        <>
+          <p className="page-sub">Not saved. The series in the editor and what each one is
+            converted with.</p>
+          <table className="spp-report bm-preview-series"><tbody>
+            {preview.constituents.map((c) => (
+              <tr key={c.series_id}>
+                <td><span className="mono">{c.label}</span>
+                  <span className="dim"> · {c.field} · {c.source}</span>
+                  <div className={c.fx_procode || c.fx_divisor_procode ? '' : 'dim'}>
+                    {c.fx_procode || c.fx_divisor_procode
+                      ? <>price{c.fx_procode ? <> × <span className="mono">{c.fx_procode}</span></> : null}
+                        {c.fx_divisor_procode ? <> ÷ <span className="mono">{c.fx_divisor_procode}</span></> : null}</>
+                      : 'no conversion'}
+                  </div></td>
+                <td className={`num ${c.converted_points ? 'dim' : 'neg'}`}>
+                  {c.converted_points
+                    ? <>{fDate(c.from)} – {fDate(c.to)}<br />{nInt(c.converted_points)} converted prices</>
+                    : (c.points ? 'the conversion has no data' : 'no prices yet')}</td>
+              </tr>
+            ))}
+          </tbody></table>
+
+          <div className="panel-title" style={{ marginTop: 14, fontSize: 13 }}>Index construction</div>
+          {preview.problem ? <p className="page-sub neg">{preview.problem}</p> : (
+            <>
+              <p className="page-sub">Struck at 100 on {fDate(preview.start)} with the weights above,
+                {preview.rebalance === 'daily'
+                  ? ' restored every day (each day is the weighted sum of the constituents\' changes)'
+                  : ' then held (they drift with prices)'}: {nInt(preview.dates)} dates to {fDate(preview.end)}, the last {preview.rows.length} shown.
+                {preview.weights_ok ? '' : ' The weights do not sum to 1 or 100 yet: shown in proportion.'}</p>
+              <div className="table-wrap bm-preview-table">
+                <table>
+                  <thead><tr><th className="bm-name">Date</th>
+                    {preview.constituents.map((c) => <th key={c.series_id}>{c.label}</th>)}
+                    <th>Index</th><th>Daily</th></tr></thead>
+                  <tbody>
+                    {preview.rows.map((r) => (
+                      <tr key={r.date}>
+                        <td className="bm-name">{fDate(r.date)}</td>
+                        {r.legs.map((l, i) => (
+                          <td key={preview.constituents[i].series_id} className="num">
+                            {px(l.converted)}
+                            <div className="dim">
+                              {l.factor != null && Math.abs(l.factor - 1) > 1e-12
+                                ? `${px(l.raw)} × ${px(l.factor)} · ` : ''}
+                              {(l.weight * 100).toLocaleString('es-PE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%
+                            </div></td>
+                        ))}
+                        <td className="num"><b>{px(r.level)}</b></td>
+                        <td className={`num ${r.change == null ? 'dim' : (r.change > 0 ? 'pos' : r.change < 0 ? 'neg' : '')}`}>
+                          {r.change == null ? '—'
+                            : `${r.change > 0 ? '+' : ''}${(r.change * 100).toLocaleString('es-PE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <p className="page-sub dim">Each constituent: its converted price, under it the raw
+                price × the conversion factor of that day (when it converts) and its weight in the
+                index. The preview stands on its own, from its first date; the saved benchmark
+                chains the new basket to the level its earlier versions reached.</p>
+            </>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+// One side of a constituent's conversion: the chosen series as a chip, or
+// a search box. The matches show only while there is text in the box and
+// go when it is cleared or a series is picked - a list of every series
+// has no place in a table cell.
+function SeriesPicker({ sign, label, value, exclude = [], onChange }) {
+  const [text, setText] = useState('');
+  const [found, setFound] = useState(null);
+  const q = text.trim();
+
+  useEffect(() => {
+    if (!q) { setFound(null); return undefined; }
+    let live = true;
+    // Wait for a pause in the typing before asking.
+    const timer = setTimeout(() => {
+      apiGet(`/api/benchmarks/series?q=${encodeURIComponent(q)}&limit=8`)
+        .then((j) => { if (live) setFound(j.series || []); })
+        .catch(() => { if (live) setFound([]); });
+    }, 250);
+    return () => { live = false; clearTimeout(timer); };
+  }, [q]);
+
+  if (value) {
+    return (
+      <div className="bm-pick">
+        <span className="bm-pick-sign" aria-hidden="true">{sign}</span>
+        <span className="bm-pick-chip mono">{value.label}
+          <button type="button" aria-label={`${label}: remove ${value.label}`}
+            onClick={() => onChange(null)}>✕</button></span>
+      </div>
+    );
+  }
+  const shown = (found || []).filter((s) => !exclude.includes(s.series_id));
+  return (
+    <div className="bm-pick">
+      <span className="bm-pick-sign" aria-hidden="true">{sign}</span>
+      <div className="bm-pick-box">
+        <input className="date-input" placeholder="search a series…" aria-label={label}
+          value={text} onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => e.key === 'Escape' && setText('')} />
+        {q && found && (
+          <ul className="bm-pick-list">
+            {shown.map((s) => (
+              <li key={s.series_id}>
+                <button type="button"
+                  onClick={() => { onChange({ series_id: s.series_id, label: s.label }); setText(''); }}>
+                  <span className="mono">{s.label}</span>
+                  <span className="dim"> · {s.detail}{s.points ? '' : ' · no prices yet'}</span>
+                </button>
+              </li>
+            ))}
+            {!shown.length && <li className="dim">No series matches.</li>}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+}
 
 export default function BenchmarkEditor({ busy, task, start, onTaskDone }) {
   // ---- which benchmarks exist ----
@@ -133,22 +291,21 @@ export default function BenchmarkEditor({ busy, task, start, onTaskDone }) {
   // ---- the new version form ----
   const [effectiveFrom, setEffectiveFrom] = useState('');
   const [changeType, setChangeType] = useState('rebalance');
+  const [rebalance, setRebalance] = useState('manual');
   const [reason, setReason] = useState('');
   const [supportDoc, setSupportDoc] = useState('');
   const [recordedBy, setRecordedBy] = useState('');
   const [constituents, setConstituents] = useState([]);
   const [query, setQuery] = useState('');
   const [results, setResults] = useState(null);
-  const [fxCatalog, setFxCatalog] = useState([]);
   const [saveEcho, setSaveEcho] = useState('');
+  const [preview, setPreview] = useState(null);     // the basket in the editor, priced
 
   useEffect(() => {
     setEffectiveFrom(todayLocal());
     // A ten-year history is the usual starting point for a new ticker.
     setTStart(`${Number(todayLocal().slice(0, 4)) - 10}-01-01`);
     loadList();
-    // A small catalog, always loaded, for the FX selectors.
-    apiGet('/api/benchmarks/series?limit=200').then((j) => setFxCatalog(j.series || [])).catch(() => {});
     // The house and its fund types, for the assignment.
     apiGet('/api/spp/config').then((c) => {
       if (c.funds?.length) setFunds(c.funds);
@@ -163,8 +320,34 @@ export default function BenchmarkEditor({ busy, task, start, onTaskDone }) {
   useEffect(() => {
     setChangeType(versions.length ? 'rebalance' : 'initial');
   }, [versions.length]);
+  // A new version starts from the way the benchmark is rebalanced today.
+  useEffect(() => { setRebalance(rebalancingOf(latest)); }, [latest?.version_id]);
 
   const [visibleResults, ShowMoreResults] = useShowAll(results || [], 8);
+
+  // The basket as it would price, asked again a moment after each change
+  // to it. Reads only: nothing is saved until "Save version".
+  const previewKey = rebalance + JSON.stringify(constituents.map((c) => [
+    c.series_id, c.weight, c.fx?.series_id || null, c.fxDivisor?.series_id || null]));
+  useEffect(() => {
+    if (!constituents.length) { setPreview(null); return undefined; }
+    let live = true;
+    const timer = setTimeout(async () => {
+      const r = await apiSend('/api/benchmarks/preview', 'POST', {
+        rows: 30,
+        rebalance,
+        constituents: constituents.map((c) => ({
+          label: c.label, series_id: c.series_id,
+          weight: c.weight === '' || Number.isNaN(Number(c.weight)) ? null : Number(c.weight),
+          fx_series_id: c.fx ? c.fx.series_id : null,
+          fx_divisor_series_id: c.fxDivisor ? c.fxDivisor.series_id : null,
+        })),
+      });
+      if (live) setPreview(r.ok ? r.data : { problem: r.data?.detail || 'The preview failed.', constituents: [], rows: [] });
+    }, 400);
+    return () => { live = false; clearTimeout(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [previewKey]);
 
   const searchSeries = async () => {
     try {
@@ -179,7 +362,8 @@ export default function BenchmarkEditor({ busy, task, start, onTaskDone }) {
   const addConstituent = (s) => {
     if (constituents.some((c) => c.series_id === s.series_id)) return;
     setConstituents([...constituents, {
-      label: s.label, series_id: s.series_id, detail: s.detail, weight: '', fx_series_id: '',
+      label: s.label, series_id: s.series_id, detail: s.detail, weight: '',
+      fx: null, fxDivisor: null,
       points: s.points,
     }]);
   };
@@ -230,7 +414,9 @@ export default function BenchmarkEditor({ busy, task, start, onTaskDone }) {
       label: c.label, series_id: c.series_id,
       detail: `${c.field} · ${c.source} · ${c.procode}`,
       weight: String(+(c.weight * 100).toFixed(4)),
-      fx_series_id: c.fx_series_id ? String(c.fx_series_id) : '',
+      fx: c.fx_series_id ? { series_id: c.fx_series_id, label: c.fx_procode } : null,
+      fxDivisor: c.fx_divisor_series_id
+        ? { series_id: c.fx_divisor_series_id, label: c.fx_divisor_procode } : null,
     })));
     setSaveEcho({ ok: true, text: `Basket of version ${latest.version_id} loaded into the editor; saving creates a new version.` });
   };
@@ -252,8 +438,7 @@ export default function BenchmarkEditor({ busy, task, start, onTaskDone }) {
     setSaveEcho('');
     const body = {
       effective_from: effectiveFrom,
-      method: METHOD,
-      rebalance_frequency: null,
+      ...REBALANCING[rebalance],
       change_type: changeType,
       reason: reason.trim(),
       support_doc: supportDoc.trim() || null,
@@ -261,7 +446,8 @@ export default function BenchmarkEditor({ busy, task, start, onTaskDone }) {
       supersedes_version_id: latest ? latest.version_id : null,
       constituents: constituents.map((c) => ({
         label: c.label, series_id: c.series_id, weight: Number(c.weight),
-        fx_series_id: c.fx_series_id ? Number(c.fx_series_id) : null,
+        fx_series_id: c.fx ? c.fx.series_id : null,
+        fx_divisor_series_id: c.fxDivisor ? c.fxDivisor.series_id : null,
       })),
     };
     const r = await apiSend(`/api/benchmarks/${encodeURIComponent(current.procode)}/versions`, 'POST', body);
@@ -270,6 +456,30 @@ export default function BenchmarkEditor({ busy, task, start, onTaskDone }) {
     loadVersions(current.procode);
     setSaveEcho({ ok: true, text: `Version ${r.data.version_id} saved, effective from ${fDate(effectiveFrom)}.` });
     await materialize(current.procode, current.display_name);
+  };
+
+  // ---- removing one version ----
+  // The version whose row shows the removal question, null when none. The
+  // server removes it and rebuilds from the ones that remain in one
+  // transaction: a rebuild that fails leaves everything as it was.
+  const [removingVersion, setRemovingVersion] = useState(null);
+  const [versionEcho, setVersionEcho] = useState('');
+  useEffect(() => { setRemovingVersion(null); setVersionEcho(''); }, [selected]);
+  const removeVersion = async (v) => {
+    if (!current) return;
+    setRemovingVersion(null);
+    const { procode, display_name: label } = current;
+    const r = await apiSend(
+      `/api/benchmarks/${encodeURIComponent(procode)}/versions/${v.version_id}`, 'DELETE');
+    if (!r.ok) { setVersionEcho({ ok: false, text: r.data.detail }); return; }
+    setVersionEcho({ ok: true, text: `Removing version ${v.version_id} and rebuilding ${label}…` });
+    start(r.data.action, onTaskDone((t) => {
+      loadList();
+      loadVersions(procode);
+      setVersionEcho(t.error
+        ? { ok: false, text: `Version ${v.version_id} was not removed and the series is intact: ${t.error}` }
+        : { ok: true, text: `Version ${v.version_id} removed; ${label} rebuilt from the versions that remain.` });
+    }));
   };
 
   // Changelog rows of one version, by series, for the marks in the history.
@@ -357,8 +567,10 @@ export default function BenchmarkEditor({ busy, task, start, onTaskDone }) {
           <div className="panel-title">New version of "{current?.display_name || '—'}"</div>
           <p className="page-sub">The basket is <b>append-only</b>: changing weights or constituents
             edits nothing, it creates a new version from its effective date, with a reason.
-            Rebalancing is <b>manual</b>: the weights you declare hold from that date until the
-            next version, which is the one that rebalances. Levels are rebuilt from the first
+            Rebalancing is <b>manual</b> (the weights are struck on that date and drift with
+            prices until the next version, which is the one that rebalances) or <b>daily</b> (the
+            weights are restored every day: each day's return is the weighted sum of the
+            constituents' returns). Levels are rebuilt from the first
             version (base 100) and never loaded by hand.</p>
 
           <div className="controls spp-controls">
@@ -378,7 +590,14 @@ export default function BenchmarkEditor({ busy, task, start, onTaskDone }) {
                   .filter(([k]) => (versions.length ? k !== 'initial' : k === 'initial'))
                   .map(([k, label]) => <option key={k} value={k}>{label}</option>)}
               </select></div>
+            <div className="field"><label>Rebalancing</label>
+              <SppSeg items={[['Manual', 'manual'], ['Daily', 'daily']]} value={rebalance} onChange={setRebalance} /></div>
           </div>
+          {latest && rebalance !== rebalancingOf(latest) && (
+            <p className="page-sub dim" style={{ margin: '6px 0 0' }}>
+              This changes how the benchmark is rebalanced from the effective date on (it is {rebalancingOf(latest)} today):
+              "Methodology change" is the change type that says so.</p>
+          )}
           <div className="controls spp-controls" style={{ marginTop: 8 }}>
             <div className="field" style={{ flex: '1 1 320px' }}>
               <label htmlFor="v-reason">Reason (required)</label>
@@ -404,9 +623,15 @@ export default function BenchmarkEditor({ busy, task, start, onTaskDone }) {
           <div className="controls" style={{ marginTop: 10 }}>
             <input className="date-input" placeholder="Search series (code, ticker, name, ISIN)…"
               aria-label="Search series"
-              value={query} onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && searchSeries()} />
-            <button className="btn" onClick={searchSeries}>Search</button>
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                // No text, no list: the results of a search that is no
+                // longer on screen would only be in the way.
+                if (!e.target.value.trim()) setResults(null);
+              }}
+              onKeyDown={(e) => e.key === 'Enter' && query.trim() && searchSeries()} />
+            <button className="btn" disabled={!query.trim()} onClick={searchSeries}>Search</button>
           </div>
           {results && (
             <div className="table-wrap" style={{ marginTop: 8 }}>
@@ -461,7 +686,7 @@ export default function BenchmarkEditor({ busy, task, start, onTaskDone }) {
           <div className="table-wrap" style={{ marginTop: 10 }}>
             <table>
               <thead><tr><th>Constituent</th><th>Series</th><th className="num">Weight</th>
-                <th>FX (optional)</th><th></th></tr></thead>
+                <th>Conversion (optional)</th><th></th></tr></thead>
               <tbody>
                 {constituents.length ? constituents.map((c, i) => (
                   <tr key={c.series_id}>
@@ -473,15 +698,15 @@ export default function BenchmarkEditor({ busy, task, start, onTaskDone }) {
                         onChange={(e) => setConstituents(
                           constituents.map((x, j) => (j === i ? { ...x, weight: e.target.value } : x)))} />
                     </td>
-                    <td>
-                      <select className="select" value={c.fx_series_id} aria-label={`FX of ${c.label}`}
-                        onChange={(e) => setConstituents(
-                          constituents.map((x, j) => (j === i ? { ...x, fx_series_id: e.target.value } : x)))}>
-                        <option value="">— no conversion —</option>
-                        {fxCatalog.map((s) => (
-                          <option key={s.series_id} value={String(s.series_id)}>{s.label} · {s.field} · {s.source}</option>
-                        ))}
-                      </select>
+                    <td className="bm-conv">
+                      <SeriesPicker sign="×" label={`Multiply ${c.label} by`} value={c.fx}
+                        exclude={[c.series_id, c.fxDivisor?.series_id]}
+                        onChange={(v) => setConstituents(
+                          constituents.map((x, j) => (j === i ? { ...x, fx: v } : x)))} />
+                      <SeriesPicker sign="÷" label={`Divide ${c.label} by`} value={c.fxDivisor}
+                        exclude={[c.series_id, c.fx?.series_id]}
+                        onChange={(v) => setConstituents(
+                          constituents.map((x, j) => (j === i ? { ...x, fxDivisor: v } : x)))} />
                     </td>
                     <td><button className="btn danger"
                       onClick={() => setConstituents(constituents.filter((_, j) => j !== i))}>Remove</button></td>
@@ -490,6 +715,10 @@ export default function BenchmarkEditor({ busy, task, start, onTaskDone }) {
               </tbody>
             </table>
           </div>
+          <p className="page-sub dim">Conversion: the constituent's price is multiplied by the × series
+            and divided by the ÷ series, each read at its last quote on or before the date. Only ÷ is
+            1 / series (a rate quoted the other way); both is a ratio of two series. Leave both empty
+            for no conversion.</p>
           <p className="page-sub">Sum of weights: <b className={sumOk ? 'pos' : 'neg'}>
             {weightSum.toLocaleString('es-PE', { maximumFractionDigits: 4 })}</b> (must be 1 or 100)</p>
 
@@ -507,12 +736,16 @@ export default function BenchmarkEditor({ busy, task, start, onTaskDone }) {
         </div>
 
         <div className="panel">
+          <BasketPreview preview={preview} empty={!constituents.length} />
           <div className="panel-title">Computed series</div>
           <p className="page-sub">
             {current?.points
               ? `${nInt(current.points)} dates · ${fDate(current.from)} to ${fDate(current.to)} · last level ${
                 current.last_level.toLocaleString('es-PE', { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`
               : 'No computed series yet: save a version and rebuild.'}
+            {current?.points > 0 && versions.length > 0 && current.from > versions[0].effective_from
+              ? ` Declared from ${fDate(versions[0].effective_from)}, built from ${fDate(current.from)}: the first date every series of the basket has data.`
+              : ''}
           </p>
           {current?.points > 0 && (
             <div className="controls" style={{ marginBottom: 12 }}>
@@ -522,15 +755,32 @@ export default function BenchmarkEditor({ busy, task, start, onTaskDone }) {
           )}
 
           <div className="panel-title">Version history</div>
-          <p className="page-sub">Each version holds from its date until the next. Nothing is deleted:
-            a correction is another version that says which one it supersedes and why.</p>
+          <p className="page-sub">Each version holds from its date until the next; of two with the
+            same date, the last one saved holds. A change is another version that says which one it
+            supersedes and why. A version saved by mistake can be removed: the index is then rebuilt
+            from the ones that remain.</p>
+          <Echo echo={versionEcho} />
           {versions.length ? [...versions].reverse().map((v) => {
             const changes = changesOf(v.version_id);
             const dropped = Object.values(changes).filter((r) => r.change === 'dropped');
             return (
               <div key={v.version_id} style={{ marginBottom: 14 }}>
-                <div className="panel-title" style={{ fontSize: 13 }}>
-                  Version {v.version_id} · from {fDate(v.effective_from)} · {CHANGE_TYPES[v.change_type] || v.change_type}
+                <div className="panel-title" style={{ fontSize: 13, display: 'flex', gap: 10,
+                  alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                  <span>Version {v.version_id} · from {fDate(v.effective_from)} · {CHANGE_TYPES[v.change_type] || v.change_type}</span>
+                  {/* Asks twice, as the removal of a benchmark does. The only
+                      version cannot go: the benchmark would have no basket. */}
+                  {versions.length > 1 && (removingVersion === v.version_id ? (
+                    <span className="bm-confirm">
+                      Remove version {v.version_id} and rebuild? There is no undo.
+                      <button type="button" className="btn active" disabled={busy}
+                        onClick={() => removeVersion(v)}>Yes, remove</button>
+                      <button type="button" className="btn" onClick={() => setRemovingVersion(null)}>Cancel</button>
+                    </span>
+                  ) : (
+                    <button type="button" className="btn" disabled={busy} title="Remove this version"
+                      onClick={() => { setRemovingVersion(v.version_id); setVersionEcho(''); }}>Remove</button>
+                  ))}
                 </div>
                 <p className="page-sub" style={{ margin: '2px 0 6px' }}>
                   <b>{v.reason}</b>
@@ -545,7 +795,7 @@ export default function BenchmarkEditor({ busy, task, start, onTaskDone }) {
                     const ch = changes[c.series_id];
                     const mark = ch ? CHANGE_MARK[ch.change] : '';
                     const before = ch && ch.change === 'reweighted' ? ` (was ${pctOf(ch.weight_before)})` : '';
-                    return [`${c.label}${c.fx_series_id ? ' (with FX)' : ''}${mark ? ` · ${mark}` : ''}`,
+                    return [`${c.label}${conversionOf(c)}${mark ? ` · ${mark}` : ''}`,
                       `${pctOf(c.weight)}${before}`];
                   }),
                   ...dropped.map((r) => [`${r.label} · ${CHANGE_MARK.dropped}`, `was ${pctOf(r.weight_before)}`]),
