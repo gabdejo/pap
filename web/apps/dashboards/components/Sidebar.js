@@ -23,6 +23,7 @@ const ITEMS = [
   { href: '/spp/', label: 'SPP Unit Value', icon: '◷' },
   { href: '/benchmarks/', label: 'Benchmarks', icon: '◈' },
   { href: '/risk/', label: 'Risk', icon: '△' },
+  { href: '/factsheets/', label: 'Factsheets', icon: '▧' },
   { href: '/status/', label: 'Status', icon: '●' },
 ];
 const SOON = [
