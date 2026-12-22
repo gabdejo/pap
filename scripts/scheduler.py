@@ -305,6 +305,18 @@ def job_dividends_bloomberg() -> date:
     return run_date
 
 
+def job_fund_currency_bloomberg() -> date:
+    """Look-through currency breakdown of held funds, BQL through Excel.
+    Weekly re-pull of the last month-end: a snapshot is replaced, so a
+    filing Bloomberg publishes late is picked up without a monthly
+    trigger. Needs the Terminal logged in and Excel free."""
+    logger.info("--- job: fund currency bloomberg ---")
+    from src.pipelines.funds.bloomberg.currency.run import last_month_end, run
+    as_of = last_month_end()
+    run(dates=[as_of])
+    return as_of
+
+
 def job_dim_enrichment() -> None:
     """Weekly Bloomberg dim enrichment, 'new' mode only: securities never
     asked about plus unrecognised ones past the retry window. Refreshing
@@ -472,7 +484,8 @@ def _register(
 JOBS: dict[str, tuple[Callable, str, Optional[Callable[[], bool]], Optional[Callable[[], bool]]]] = {
     "prices_bloomberg": (job_prices_bloomberg, "Bloomberg daily prices",   None,             bloomberg_enabled),
     "dividends_bloomberg": (job_dividends_bloomberg, "Bloomberg adjustment factors", None,    bloomberg_enabled),
-    "dim_enrichment":   (job_dim_enrichment,   "Bloomberg dim enrichment", None,             bloomberg_enabled),
+    "fund_currency_bloomberg": (job_fund_currency_bloomberg, "Bloomberg fund currency breakdown", None, bloomberg_enabled),
+    "dim_enrichment":   (job_dim_enrichment,  "Bloomberg dim enrichment", None,             bloomberg_enabled),
     "acquire_sbs":      (job_acquire_sbs,      "SBS daily acquisition",    None,             scraper_enabled),
     "acquire_spp":      (job_acquire_spp,      "SPP valor cuota scrape",   None,             scraper_enabled),
     "acquire_lva":      (job_acquire_lva,      "LVA indices scrape + load", None,            scraper_enabled),

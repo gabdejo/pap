@@ -16,6 +16,9 @@ playwright
 # pandas engine for the SBS history workbook, an xlsx inside a .xls name
 # (src/shared/tabular.py, valor_cuota/extract.py).
 openpyxl
+# Drives Excel over COM for BQL, which is not entitled on the Desktop API
+# (funds/bloomberg/currency/extract.py). Bloomberg workstation only.
+pywin32; sys_platform == "win32"
 exchange_calendars
 apscheduler<4
 

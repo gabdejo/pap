@@ -71,6 +71,17 @@ jobs:
     minute: 0
     timezone: America/New_York   # office hours follow the NYSE session
 
+  # Look-through currency weights of held funds, BQL through Excel.
+  # Weekly on purpose: it re-pulls the LAST MONTH-END each time, so the
+  # snapshot fills in as fund filings reach Bloomberg. After
+  # dim_enrichment, which is what classifies a new holding as a fund.
+  fund_currency_bloomberg:
+    machine: BLOOMBERG-MSI
+    day_of_week: mon
+    hour: 11
+    minute: 0
+    timezone: America/New_York
+
   acquire_sbs:
     machine: BLOOMBERG-MSI
     day_of_week: mon-fri

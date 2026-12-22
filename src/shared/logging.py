@@ -59,6 +59,11 @@ def setup_logging(name: str, level: int = logging.INFO) -> None:
     # Using stdout rather than stderr so that NSSM and Windows
     # Task Scheduler capture output cleanly without mixing with
     # Python tracebacks which go to stderr.
+    # A CMD console is cp850/cp1252: a message with a character outside
+    # it raises UnicodeEncodeError inside emit(), which logging prints
+    # as a "--- Logging error ---" block. Degrade to '?' instead.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
     stream_handler = logging.StreamHandler(sys.stdout)
     stream_handler.setLevel(level)
     stream_handler.setFormatter(formatter)
