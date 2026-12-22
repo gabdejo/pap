@@ -1,19 +1,23 @@
 # web/api/routes/benchmarks.py
 # ---------------------------------------------------------------------------
 # /api/benchmarks : the composite indices (benchmarks, targets) - which
-# exist, their versioned definitions, the changelog, the series catalog a
+# exist, their versioned definitions, the changelog, the constituents next
+# to the index with the dates each one did not quote on, the series catalog a
 # basket draws from (every price source, found by procode, name, ticker or
 # ISIN, with coverage), and the writes: append a version, materialize,
 # register a Bloomberg ticker.
 #
-# Definitions are append-only: there is no PUT or DELETE here. A change is
-# POSTed as a new version with its reason; the materialization runs in the
-# shared background task (the frontend follows /api/tasks/current). The
+# Definitions are never edited: there is no PUT here. A change is POSTed as
+# a new version with its reason; a version saved by mistake can be removed
+# (DELETE), which rebuilds the index from the ones that remain. The
+# materialization runs in the shared background task (the frontend follows
+# /api/tasks/current). The
 # ticker registration writes the registry only: the series is born
 # 'backfill-pending' and the Bloomberg machine fetches its history.
 # ---------------------------------------------------------------------------
 from __future__ import annotations
 
+import psycopg
 from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel
 
@@ -40,6 +44,8 @@ class ConstituentIn(BaseModel):
     series_id: int
     weight: float
     fx_series_id: int | None = None
+    # The conversion factor is fx / fx_divisor, a missing side read as 1.
+    fx_divisor_series_id: int | None = None
 
 
 class VersionIn(BaseModel):
@@ -52,6 +58,22 @@ class VersionIn(BaseModel):
     recorded_by: str | None = None
     supersedes_version_id: int | None = None
     constituents: list[ConstituentIn]
+
+
+class PreviewConstituentIn(BaseModel):
+    label: str = ""
+    series_id: int
+    # A basket being typed: the weight may still be empty.
+    weight: float | None = None
+    fx_series_id: int | None = None
+    fx_divisor_series_id: int | None = None
+
+
+class PreviewIn(BaseModel):
+    constituents: list[PreviewConstituentIn]
+    rows: int = 30
+    # "manual" (weights drift until the next version) or "daily".
+    rebalance: str = "manual"
 
 
 class SeriesIn(BaseModel):
@@ -118,10 +140,24 @@ def get_levels(procode: str,
     return result
 
 
+@router.get("/{procode}/constituents")
+def get_constituents(procode: str,
+                     date_from: str | None = Query(None, alias="from"),
+                     date_to: str | None = Query(None, alias="to")) -> dict:
+    """The constituents next to the index over a window, rebased with it,
+    and the dates each series - constituent or conversion leg - did not
+    quote on."""
+    result = svc.constituents_panel(procode, iso_date(date_from), iso_date(date_to))
+    if result is None:
+        raise _not_found(procode)
+    return result
+
+
 @router.get("/{procode}/windows")
-def get_windows(procode: str) -> dict:
-    """Return windows of the index, its house fund and the fund's excess."""
-    result = svc.windows(procode)
+def get_windows(procode: str, date: str | None = Query(None)) -> dict:
+    """Return windows of the index, its house fund and the fund's excess,
+    at a control date (the latest close when none is given)."""
+    result = svc.windows(procode, iso_date(date))
     if result is None:
         raise _not_found(procode)
     return result
@@ -133,6 +169,40 @@ def get_risk(procode: str,
              date_to: str | None = Query(None, alias="to")) -> dict:
     """Realized volatility, tracking error and information ratio over a window."""
     result = svc.risk(procode, iso_date(date_from), iso_date(date_to))
+    if result is None:
+        raise _not_found(procode)
+    return result
+
+
+@router.get("/{procode}/rolling-te")
+def get_rolling_te(procode: str,
+                   window: int = Query(svc.ROLLING_WINDOW_DEFAULT, ge=svc.ROLLING_WINDOW_MIN,
+                                       le=svc.ROLLING_WINDOW_MAX,
+                                       description="daily returns in each window"),
+                   date_from: str | None = Query(None, alias="from"),
+                   date_to: str | None = Query(None, alias="to")) -> dict:
+    """Rolling annualized tracking error of every AFP's fund against the index."""
+    result = svc.rolling_te(procode, window, iso_date(date_from), iso_date(date_to))
+    if result is None:
+        raise _not_found(procode)
+    return result
+
+
+@router.get("/{procode}/rolling-alpha")
+def get_rolling_alpha(procode: str,
+                      window: int = Query(svc.ROLLING_WINDOW_DEFAULT, ge=svc.ROLLING_WINDOW_MIN,
+                                          le=svc.ROLLING_WINDOW_MAX,
+                                          description="daily returns in each window"),
+                      against: str = Query(svc.AGAINST_BENCHMARK,
+                                           description="benchmark, or the name of an AFP"),
+                      date_from: str | None = Query(None, alias="from"),
+                      date_to: str | None = Query(None, alias="to")) -> dict:
+    """Rolling alpha of the house fund against the index or another AFP,
+    with the distribution of the figures and where the last one stands."""
+    try:
+        result = svc.rolling_alpha(procode, window, against, iso_date(date_from), iso_date(date_to))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
     if result is None:
         raise _not_found(procode)
     return result
@@ -167,6 +237,16 @@ def post_benchmark(body: BenchmarkIn) -> dict:
     and assigns it to a house fund when `fund` is given."""
     try:
         return svc.create(body.procode, body.display_name, body.base_currency, body.fund)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+@router.post("/preview")
+def post_preview(body: PreviewIn) -> dict:
+    """The basket in the editor as it would price: series, conversions,
+    index and daily change. Reads only; nothing is stored."""
+    try:
+        return svc.preview(body.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
@@ -216,7 +296,39 @@ def delete_benchmark(procode: str) -> dict:
         raise _not_found(procode) from None
     except BenchmarkInUse as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
+    except psycopg.errors.ForeignKeyViolation as exc:
+        # A table the removal does not know still holds rows of it. Nothing
+        # was removed (one transaction); say which table, instead of a
+        # bare error the screen cannot show.
+        table = exc.diag.table_name or "another table"
+        raise HTTPException(
+            status_code=409,
+            detail=f"Not removed: {table} still holds rows of this benchmark.") from None
     return {"ok": True, **result}
+
+
+@router.delete("/{procode}/versions/{version_id}")
+def delete_version(procode: str, version_id: int) -> dict:
+    """Removes one version and rebuilds the index from the ones that remain,
+    in the background task and in one transaction: a rebuild that fails
+    leaves the version and the series as they were. The dashboard asks the
+    operator to confirm before calling this. The only version of a
+    benchmark is refused: remove the benchmark instead."""
+    try:
+        version = svc.check_version_removal(procode, version_id)
+    except LookupError as exc:
+        detail = str(exc) if "Version" in str(exc) else f"No benchmark named {procode}."
+        raise HTTPException(status_code=404, detail=detail) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    bench = svc.get(procode)
+    action = f"removal of version {version['version_id']} of {bench['display_name']}"
+    try:
+        task.launch(action, task.with_log(svc.remove_version, procode=procode,
+                                          version_id=version_id))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    return {"ok": True, "action": action}
 
 
 @router.post("/{procode}/materialize")

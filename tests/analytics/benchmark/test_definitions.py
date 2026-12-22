@@ -102,3 +102,18 @@ def test_the_writer_never_updates_or_deletes_a_version():
             f"definitions.py must not UPDATE or DELETE {table}")
     assert re.search(r"INSERT\s+INTO\s+dim_benchmark_version\b", source)
     assert re.search(r"INSERT\s+INTO\s+benchmark_constituent\b", source)
+
+
+def test_a_conversion_keeps_both_sides_and_refuses_the_same_series_twice():
+    from src.pipelines.analytics.benchmark.definitions import validate_version
+    basket = [{"label": "A", "series_id": 1, "weight": 1, "fx_series_id": 7,
+               "fx_divisor_series_id": "8"}]
+    v = validate_version(dt.date(2026, 1, 5), "buy_and_hold", "initial", "why", basket)
+    assert v["constituents"][0]["fx_series_id"] == 7
+    assert v["constituents"][0]["fx_divisor_series_id"] == 8
+    plain = validate_version(dt.date(2026, 1, 5), "buy_and_hold", "initial", "why",
+                             [{"label": "A", "series_id": 1, "weight": 1}])
+    assert plain["constituents"][0]["fx_divisor_series_id"] is None
+    basket[0]["fx_divisor_series_id"] = 7
+    with pytest.raises(ValueError, match="same series"):
+        validate_version(dt.date(2026, 1, 5), "buy_and_hold", "initial", "why", basket)

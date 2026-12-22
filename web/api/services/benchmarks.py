@@ -8,6 +8,7 @@
 # ---------------------------------------------------------------------------
 from __future__ import annotations
 
+import datetime as dt
 import io
 import logging
 
@@ -18,6 +19,7 @@ from src.db import onboard
 from src.db.connection import get_connection
 from src.db.queries import get_entity_id
 from src.pipelines.analytics.benchmark import definitions, removal
+from src.pipelines.analytics.benchmark import materialize as materialize_module
 from src.pipelines.analytics.benchmark.materialize import SOURCE_MODEL, materialize
 from src.pipelines.prices.sbs.valor_cuota import afps
 from web.api.services import spp
@@ -110,6 +112,29 @@ def delete(procode: str) -> dict:
     return result
 
 
+def check_version_removal(procode: str, version_id: int) -> dict:
+    """The version, when it can be removed (reads only). LookupError for an
+    unknown benchmark or version, ValueError when it is the only one."""
+    with get_connection() as conn:
+        return removal.removable_version(conn, _portfolio_id(conn, procode), version_id)
+
+
+def remove_version(procode: str, version_id: int) -> dict:
+    """
+    Removes one version and rebuilds the benchmark from the ones that
+    remain, in ONE transaction (runs in the task): if the rebuild fails,
+    the version and the stored series are back as they were.
+    """
+    with get_connection() as conn:
+        pid = _portfolio_id(conn, procode)
+        removal.delete_version(conn, pid, version_id)
+        summary = materialize(conn, pid)
+    summary["from"] = str(summary["from"])
+    summary["to"] = str(summary["to"])
+    summary["removed_version_id"] = version_id
+    return summary
+
+
 def _portfolio_id(conn, procode: str) -> int:
     bench = definitions.benchmark_by_procode(conn, procode)
     if bench is None or bench["portfolio_type"] != definitions.PORTFOLIO_TYPE:
@@ -132,6 +157,9 @@ def versions(procode: str) -> list[dict]:
                 "constituents": [{"series_id": c["series_id"], "label": c["label"],
                                   "weight": float(c["weight"]),
                                   "fx_series_id": c["fx_series_id"],
+                                  "fx_divisor_series_id": c["fx_divisor_series_id"],
+                                  "fx_procode": c["fx_procode"],
+                                  "fx_divisor_procode": c["fx_divisor_procode"],
                                   "procode": c["procode"], "field": c["field"],
                                   "source": c["source"]} for c in basket],
             })
@@ -364,9 +392,24 @@ def benchmark_table(procode: str, limit: int | None) -> dict | None:
 # unassigned one on its own dates.
 
 MIN_RISK_OBSERVATIONS = 20
-# The windows long enough to carry a tracking error: from three months on.
-# A daily or a monthly column has too few returns to say anything.
-RISK_WINDOW_KEYS = ("m3", "m6", "ytd", "fy", "m12", "a3", "a5", "a10")
+# The windows that carry a tracking error, each with the reference dates
+# it runs between (base close, end close): every column that spans more
+# than one day. The single-day columns have one return and no dispersion.
+# The short ones (5D, the months) are a handful of returns annualized -
+# noisy by construction, shown because the desk asked for the figure.
+RISK_WINDOWS = {
+    "d5": ("t5", "t"), "mtd": ("month", "t"),
+    "m1": ("month1", "month"), "m2": ("month2", "month1"),
+    "m3": ("m3", "t"), "m6": ("m6", "t"), "ytd": ("year", "t"), "fy": ("fy", "t"),
+    "m12": ("m12", "t"), "a1": ("year1", "year"),
+    "a3": ("a3", "t"), "a5": ("a5", "t"), "a10": ("a10", "t"),
+}
+RISK_WINDOW_KEYS = tuple(RISK_WINDOWS)
+# A standard deviation needs two returns; the table asks for no more.
+MIN_WINDOW_OBSERVATIONS = 2
+# How far before the oldest base the series are read, to tell a series
+# that already quoted by that base from one that starts inside the window.
+COVERAGE_LOOKBACK_DAYS = 15
 
 
 def _own_dates(conn, series_id: int) -> list:
@@ -375,8 +418,10 @@ def _own_dates(conn, series_id: int) -> list:
     return [r["date"] for r in cur.fetchall()]
 
 
-def windows(procode: str) -> dict | None:
-    """Return windows of one benchmark; None when it does not exist."""
+def windows(procode: str, day=None) -> dict | None:
+    """Return windows of one benchmark at a control date (the last close
+    on or before `day`; the latest one when none is given). None when the
+    benchmark does not exist."""
     with get_connection() as conn:
         bench = definitions.benchmark_by_procode(conn, procode)
         if bench is None or bench["portfolio_type"] != definitions.PORTFOLIO_TYPE:
@@ -396,7 +441,10 @@ def windows(procode: str) -> dict | None:
             dates = _own_dates(conn, bench["series_id"])
         if not dates:
             return empty
-        ref = spp.reference_dates(dates, dates[-1])
+        control = spp._control_date(dates, day)
+        if control is None:
+            return empty
+        ref = spp.reference_dates(dates, control)
         stored = spp._levels_at_or_before(conn, [bench["series_id"]], ref.values())
         lv = stored.get(bench["series_id"], {})
 
@@ -421,29 +469,38 @@ def windows(procode: str) -> dict | None:
 def _risk_rows(procode: str, fund_series: list[dict], ref: dict, keys: list) -> list[dict]:
     """
     The tracking error and information ratio rows of the windows table:
-    the fund against the index over each window of RISK_WINDOW_KEYS, from
-    the window's base close to the control date. Both series are read
-    once, from the oldest base on.
+    the fund against the index over each window of RISK_WINDOWS, between
+    the window's base close and its end close, annualized. Both series
+    are read once, from the oldest base on.
+
+    A window gets a figure only when BOTH series already quoted by its
+    base close: an index born in March has no 12M or 3Y tracking error,
+    rather than the figure of the months it does have under that heading.
     """
-    # YTD is based on the close ref calls "year"; the rest share their key.
-    base_of = {k: ref.get("year" if k == "ytd" else k) for k in RISK_WINDOW_KEYS}
-    bases = {k: d for k, d in base_of.items() if d is not None}
+    spans = {k: (ref.get(a), ref.get(b)) for k, (a, b) in RISK_WINDOWS.items()}
+    spans = {k: s for k, s in spans.items() if s[0] is not None and s[1] is not None}
     te = {k: None for k in keys}
     ir = {k: None for k in keys}
-    if bases:
-        first, last = min(bases.values()), ref["t"]
+    if spans:
+        first = min(s[0] for s in spans.values()) - dt.timedelta(days=COVERAGE_LOOKBACK_DAYS)
+        last = ref["t"]
         df = levels(procode, first, last)
         own = pd.Series(df["level"].to_numpy(dtype=float), index=list(df["date"]))
         prices = spp._prices(fund_series, first, last)
         fund = pd.Series(prices["price"].astype(float).to_numpy(), index=list(prices["date"]))
-        for k, base in bases.items():
-            m = risk_metrics(own[own.index >= base], fund[fund.index >= base])
+        for k, (base, end) in spans.items():
+            if not ((own.index <= base).any() and (fund.index <= base).any()):
+                continue
+            m = risk_metrics(own[(own.index >= base) & (own.index <= end)],
+                             fund[(fund.index >= base) & (fund.index <= end)],
+                             min_observations=MIN_WINDOW_OBSERVATIONS)
             te[k], ir[k] = m["tracking_error"], m["information_ratio"]
     return [{"label": "Tracking error", "kind": "te", "unit": "pct", "values": te},
             {"label": "Information ratio", "kind": "ir", "unit": "ratio", "values": ir}]
 
 
-def risk_metrics(bench: pd.Series, fund: pd.Series | None = None) -> dict:
+def risk_metrics(bench: pd.Series, fund: pd.Series | None = None,
+                 min_observations: int = MIN_RISK_OBSERVATIONS) -> dict:
     """
     Realized risk from two level series indexed by date. Volatility is the
     annualized standard deviation of daily log returns; the tracking error
@@ -451,7 +508,7 @@ def risk_metrics(bench: pd.Series, fund: pd.Series | None = None) -> dict:
     the information ratio the annualized mean of that difference over the
     tracking error. The year is counted in the observations the window
     actually has (returns per calendar year), not an assumed 252. Any
-    figure with fewer than MIN_RISK_OBSERVATIONS returns is None.
+    figure with fewer than `min_observations` returns is None.
     """
     out = {"volatility": None, "fund_volatility": None, "tracking_error": None,
            "information_ratio": None, "active_return": None, "observations": 0,
@@ -467,7 +524,7 @@ def risk_metrics(bench: pd.Series, fund: pd.Series | None = None) -> dict:
         return r, (len(r) / (days / 365.25) if days > 0 else 0.0)
 
     r_b, per_year = returns(bench)
-    if len(r_b) >= MIN_RISK_OBSERVATIONS:
+    if len(r_b) >= min_observations:
         out["volatility"] = float(r_b.std(ddof=1) * np.sqrt(per_year))
     if fund is None:
         out["observations"] = int(len(r_b))
@@ -481,7 +538,7 @@ def risk_metrics(bench: pd.Series, fund: pd.Series | None = None) -> dict:
     out["observations"] = int(len(r_cb))
     if len(both):
         out["from"], out["to"] = str(both.index.min()), str(both.index.max())
-    if len(r_cb) < MIN_RISK_OBSERVATIONS:
+    if len(r_cb) < min_observations:
         return out
     active = r_cf - r_cb
     te = float(active.std(ddof=1) * np.sqrt(per_year))
@@ -512,3 +569,535 @@ def risk(procode: str, date_from=None, date_to=None) -> dict | None:
                                     index=list(prices["date"]))
             label = f"{house_name} F{fund}"
     return {"procode": procode, "fund": label, **risk_metrics(own, fund_levels)}
+
+
+# ---- The Panel: rolling tracking error of every AFP against the index --------
+# One line per AFP's fund of the type the index is assigned to: at each
+# date, the tracking error of the last `window` daily returns, annualized
+# the way risk_metrics() does (by the calendar days those returns span),
+# so the last point of a line is the figure risk_metrics() gives for the
+# same dates.
+
+ROLLING_WINDOW_DEFAULT = 60
+ROLLING_WINDOW_MIN, ROLLING_WINDOW_MAX = 5, 2520
+
+
+def rolling_tracking_error(bench: pd.Series, fund: pd.Series, window: int) -> pd.Series:
+    """
+    Annualized tracking error over a moving window of `window` daily log
+    returns, on the dates BOTH series quote; indexed by the date each
+    window ends on. Empty while there are fewer returns than the window.
+    PURE: two level series indexed by date.
+    """
+    both = pd.concat([bench.rename("b"), fund.rename("f")], axis=1, join="inner").dropna()
+    both = both[(both["b"] > 0) & (both["f"] > 0)].sort_index()
+    if len(both) <= window:
+        return pd.Series(dtype=float)
+    logs = np.log(both)
+    active = (logs["f"].diff() - logs["b"].diff()).to_numpy()[1:]
+    dates = list(both.index)
+    spread = pd.Series(active).rolling(window).std(ddof=1).to_numpy()
+    out = {}
+    for i in range(window - 1, len(active)):
+        # Returns i-window+1 .. i run from the level at dates[i-window+1]
+        # to the one at dates[i+1].
+        days = (pd.Timestamp(dates[i + 1]) - pd.Timestamp(dates[i - window + 1])).days
+        if days > 0:
+            out[dates[i + 1]] = float(spread[i] * np.sqrt(window / (days / 365.25)))
+    return pd.Series(out, dtype=float)
+
+
+def rolling_te(procode: str, window: int = ROLLING_WINDOW_DEFAULT,
+               date_from=None, date_to=None) -> dict | None:
+    """
+    The rolling tracking error of every AFP's fund against one benchmark,
+    over the dates asked for; the series are read from far enough back
+    for the first date to have its whole window. None when the benchmark
+    does not exist; no series when it is not assigned to a fund.
+    """
+    with get_connection() as conn:
+        bench = definitions.benchmark_by_procode(conn, procode)
+    if bench is None or bench["portfolio_type"] != definitions.PORTFOLIO_TYPE:
+        return None
+    fund = _fund_of(bench.get("assigned_procode"))
+    out = {"procode": procode, "fund": fund, "window": window, "house": None, "series": []}
+    if fund is None:
+        return out
+    out["house"] = spp.house()
+    # Calendar days that hold `window` trading days, with room to spare.
+    read_from = None
+    if date_from:
+        read_from = pd.Timestamp(str(date_from)).date() - dt.timedelta(days=window * 2 + 15)
+    df = levels(procode, read_from, date_to)
+    own = pd.Series(df["level"].to_numpy(dtype=float), index=list(df["date"]))
+    reg = spp._registry(["valor_cuota"], funds=[fund])
+    prices = spp._prices(reg, read_from, date_to)
+    start = pd.Timestamp(str(date_from)).date() if date_from else None
+    for s in reg:
+        mine = prices[prices["series_id"] == s["series_id"]].sort_values("date")
+        if mine.empty:
+            continue
+        line = rolling_tracking_error(
+            own, pd.Series(mine["price"].astype(float).to_numpy(), index=list(mine["date"])), window)
+        points = [[str(d), v] for d, v in line.items() if start is None or d >= start]
+        out["series"].append({"afp": s["afp"], "house": s["afp"] == out["house"], "points": points})
+    return out
+
+
+# ---- The Panel: rolling alpha of the house fund, and where it stands ----------
+# The house fund's return over the last `window` daily returns minus that
+# of a reference - the index, or another AFP's fund of the same type - at
+# each date; and the distribution of those figures over the dates shown,
+# with the last one placed in it (standard deviations from the mean).
+# The alpha is the plain difference of the two window returns, NOT
+# annualized: a 60-day alpha is what was won or lost in those 60 days.
+
+AGAINST_BENCHMARK = "benchmark"
+
+
+def rolling_alpha_series(fund: pd.Series, ref: pd.Series, window: int) -> pd.Series:
+    """
+    Fund return minus reference return over a moving window of `window`
+    daily returns, on the dates BOTH series quote; indexed by the date
+    each window ends on. PURE: two level series indexed by date.
+    """
+    both = pd.concat([fund.rename("f"), ref.rename("b")], axis=1, join="inner").dropna()
+    both = both[(both["f"] > 0) & (both["b"] > 0)].sort_index()
+    if len(both) <= window:
+        return pd.Series(dtype=float)
+    change = both / both.shift(window) - 1.0
+    return (change["f"] - change["b"]).dropna()
+
+
+def distribution(values: pd.Series) -> dict:
+    """
+    Where the last value of a series stands among all of them: mean,
+    standard deviation, the last value's distance from the mean in
+    standard deviations and the share of values at or below it. PURE.
+    """
+    out = {"count": int(len(values)), "mean": None, "std": None, "last": None,
+           "z": None, "percentile": None}
+    if not len(values):
+        return out
+    last = float(values.iloc[-1])
+    out.update(mean=float(values.mean()), last=last,
+               percentile=float((values <= last).mean()))
+    if len(values) >= 2:
+        std = float(values.std(ddof=1))
+        out["std"] = std
+        if std > 0:
+            out["z"] = (last - out["mean"]) / std
+    return out
+
+
+def rolling_alpha(procode: str, window: int = ROLLING_WINDOW_DEFAULT,
+                  against: str = AGAINST_BENCHMARK, date_from=None, date_to=None) -> dict | None:
+    """
+    The rolling alpha of the house fund the benchmark is assigned to,
+    against the benchmark itself or another AFP's fund of that type, over
+    the dates asked for, with its distribution. None when the benchmark
+    does not exist; ValueError for a reference that is neither.
+    """
+    with get_connection() as conn:
+        bench = definitions.benchmark_by_procode(conn, procode)
+    if bench is None or bench["portfolio_type"] != definitions.PORTFOLIO_TYPE:
+        return None
+    fund = _fund_of(bench.get("assigned_procode"))
+    name = bench["display_name"] or procode
+    out = {"procode": procode, "fund": fund, "window": window, "against": against,
+           "house": None, "reference": None, "points": [],
+           "options": [{"key": AGAINST_BENCHMARK, "label": name}],
+           "stats": distribution(pd.Series(dtype=float))}
+    if fund is None:
+        return out
+    house_name = spp.house()
+    out["house"] = house_name
+    reg = spp._registry(["valor_cuota"], funds=[fund])
+    others = [s for s in reg if s["afp"] != house_name]
+    out["options"] += [{"key": s["afp"], "label": f"{s['afp']} F{fund}"} for s in others]
+    mine = [s for s in reg if s["afp"] == house_name]
+    rival = [s for s in others if s["afp"] == against]
+    if against != AGAINST_BENCHMARK and not rival:
+        raise ValueError(f"'{against}' is neither the benchmark nor an AFP with a Fund {fund}.")
+    if not mine:
+        return out
+
+    read_from = None
+    if date_from:
+        read_from = pd.Timestamp(str(date_from)).date() - dt.timedelta(days=window * 2 + 15)
+    prices = spp._prices(mine + rival, read_from, date_to)
+
+    def series_of(s):
+        rows = prices[prices["series_id"] == s["series_id"]].sort_values("date")
+        return pd.Series(rows["price"].astype(float).to_numpy(), index=list(rows["date"]))
+
+    if rival:
+        ref, out["reference"] = series_of(rival[0]), f"{against} F{fund}"
+    else:
+        df = levels(procode, read_from, date_to)
+        ref = pd.Series(df["level"].to_numpy(dtype=float), index=list(df["date"]))
+        out["reference"] = name
+    line = rolling_alpha_series(series_of(mine[0]), ref, window)
+    if date_from:
+        line = line[line.index >= pd.Timestamp(str(date_from)).date()]
+    out["points"] = [[str(d), float(v)] for d, v in line.items()]
+    out["stats"] = distribution(line)
+    return out
+
+
+# ---- The Panel: the constituents behind the index ----------------------------
+# The index is one line; what it is made of is several, and a hole in one
+# of them does not show in the index - the chain carries the last quote
+# forward and prints a level anyway. This read puts every constituent next
+# to the index over the chart's window, priced the way the materialization
+# prices it (conversion legs folded in, total return through the adjustment
+# factors) and rebased with the index, and counts for each series the
+# index dates it did not quote on and the stretches it went without a quote.
+
+# A stretch between two quotes longer than this many calendar days is
+# called out: a long weekend with a holiday on each side is 5.
+LONG_GAP_DAYS = 5
+
+
+def quote_gaps(quotes: list, grid: list, long_days: int = LONG_GAP_DAYS) -> dict:
+    """
+    How one series covers the index's dates. PURE.
+
+    `quotes`: the dates the series has a price on, sorted (its history);
+    `grid`: the index's dates in the window, sorted, not empty.
+
+    quotes   the series' own quotes inside the window
+    dates    the index's dates in the window
+    carried  index dates the series did not quote on: the index priced it
+             there with an earlier quote
+    last     its last quote at or before the window's end
+    behind_days  calendar days from that quote to the window's end
+    longest  the longest stretch between two consecutive quotes that
+             touches the window, {from, to, days, open}; `open` is the
+             stretch from the last quote to the window's end, still running
+    long_gaps    every such stretch of more than `long_days` days
+    """
+    start, end = grid[0], grid[-1]
+    inside = [d for d in quotes if start <= d <= end]
+    own = set(inside)
+    before = [d for d in quotes if d < start]
+    # A stretch that began before the window reaches into it unless the
+    # series quotes on the window's first date.
+    walk = ([before[-1]] if before and start not in own else []) + inside
+    gaps = [{"from": a, "to": b, "days": (b - a).days, "open": False}
+            for a, b in zip(walk, walk[1:])]
+    last = walk[-1] if walk else None
+    behind = (end - last).days if last is not None else None
+    if behind:
+        gaps.append({"from": last, "to": end, "days": behind, "open": True})
+    longest = max(gaps, key=lambda g: g["days"]) if gaps else None
+    return {"quotes": len(inside), "dates": len(grid),
+            "carried": sum(1 for d in grid if d not in own),
+            "last": last, "behind_days": behind, "longest": longest,
+            "long_gaps": [g for g in gaps if g["days"] > long_days]}
+
+
+def _gaps_json(g: dict) -> dict:
+    def stretch(s):
+        return None if s is None else {**s, "from": str(s["from"]), "to": str(s["to"])}
+    return {**g, "last": str(g["last"]) if g["last"] else None,
+            "longest": stretch(g["longest"]),
+            "long_gaps": [stretch(s) for s in g["long_gaps"]]}
+
+
+def rebased_line(prices: dict, factors: dict, grid: list, index: dict) -> list:
+    """
+    One constituent's total-return line over the index's window, on the
+    index's scale. PURE.
+
+    `prices`: {date: converted price}, `factors`: {ex_date: factor} (may
+    be empty), `grid`: the index's dates in the window, `index`: {date:
+    index value} on those dates. The line starts at the index's own value:
+    on the window's first date, from the quote the index used there, or -
+    for a series born inside the window - on its first quote, at the value
+    the index had by then. Only the series' own quotes are points: a date
+    it did not quote on is not drawn as if it had.
+    """
+    dates = sorted(prices)
+    if not dates or not grid:
+        return []
+    start, end = grid[0], grid[-1]
+    q0, p0 = materialize_module._quote_at(prices, dates, start)
+    base = index[start]
+    if p0 is None:
+        inside = [d for d in dates if start <= d <= end]
+        if not inside:
+            return []
+        q0, p0 = inside[0], prices[inside[0]]
+        # The index value at or before that quote.
+        at = [d for d in grid if d <= q0]
+        base = index[at[-1]]
+    if not p0:
+        return []
+    cum = materialize_module._cum_factors(factors) if factors else None
+    out = []
+    for d in dates:
+        if d < start or d > end or d < q0:
+            continue
+        held = 1.0 / materialize_module._factor_between(cum, q0, d) if cum else 1.0
+        out.append((d, prices[d] * held / p0 * base))
+    return out
+
+
+def constituents_panel(procode: str, date_from=None, date_to=None) -> dict | None:
+    """
+    The constituents of one benchmark over a window: the index rebased to
+    100 on the window's first date, each constituent's line on that scale,
+    and how each series - the constituents and the conversion legs - covers
+    the index's dates. The baskets are those of the versions that govern
+    some date of the window; `current` marks the basket in force at its
+    end. None when the benchmark does not exist.
+    """
+    with get_connection() as conn:
+        bench = definitions.benchmark_by_procode(conn, procode)
+        if bench is None or bench["portfolio_type"] != definitions.PORTFOLIO_TYPE:
+            return None
+        out = {"procode": procode, "display_name": bench["display_name"] or procode,
+               "from": None, "to": None, "long_gap_days": LONG_GAP_DAYS,
+               "index": [], "constituents": [], "conversions": []}
+        if bench["series_id"] is None:
+            return out
+        cur = conn.cursor()
+        sql = "SELECT date, price FROM fact_prices WHERE series_id = %s"
+        params: list = [bench["series_id"]]
+        if date_from:
+            sql += " AND date >= %s::date"
+            params.append(str(date_from))
+        if date_to:
+            sql += " AND date <= %s::date"
+            params.append(str(date_to))
+        cur.execute(sql + " ORDER BY date", params)
+        stored = [(r["date"], float(r["price"])) for r in cur.fetchall()]
+        if not stored or not stored[0][1]:
+            return out
+        grid = [d for d, _ in stored]
+        start, end = grid[0], grid[-1]
+        index = {d: v / stored[0][1] * 100.0 for d, v in stored}
+        out.update({"from": str(start), "to": str(end),
+                    "index": [[str(d), index[d]] for d in grid]})
+
+        governing = definitions.governing_versions(conn, bench["portfolio_id"])
+        in_force = [v for v in governing if v["effective_from"] <= start]
+        touching = (in_force[-1:] or governing[:1]) + [
+            v for v in governing if start < v["effective_from"] <= end]
+        if not touching:
+            return out
+        current_id = touching[-1]["version_id"]
+
+        baskets: dict[tuple, dict] = {}
+        for v in touching:
+            for c in definitions.constituents(conn, v["version_id"]):
+                key = (c["series_id"], c["fx_series_id"], c["fx_divisor_series_id"])
+                is_current = v["version_id"] == current_id
+                entry = baskets.setdefault(key, {"versions": []})
+                # The latest version that holds it names it.
+                entry.update({"c": c, "current": is_current,
+                              "weight": float(c["weight"]) if is_current else None})
+                entry["versions"].append(v["version_id"])
+
+        price_cache: dict[int, dict] = {}
+
+        def prices_of(series_id):
+            if series_id not in price_cache:
+                price_cache[series_id] = materialize_module._prices(conn, series_id)
+            return price_cache[series_id]
+
+        # The weights the basket has drifted to by the window's end: the
+        # holdings of the last date, of the version that governs it.
+        cur.execute(
+            """
+            SELECT entity_id, weight FROM fact_positions_model
+            WHERE portfolio_id = %(pid)s
+              AND date = (SELECT MAX(date) FROM fact_positions_model
+                          WHERE portfolio_id = %(pid)s AND date <= %(end)s)
+              AND version_id = %(version)s
+            """, {"pid": bench["portfolio_id"], "end": end, "version": current_id})
+        drifted = {r["entity_id"]: float(r["weight"]) for r in cur.fetchall()}
+
+        legs: dict[tuple, dict] = {}
+        for key, entry in baskets.items():
+            c = entry["c"]
+            raw = prices_of(c["series_id"])
+            px = raw
+            if c["fx_series_id"] is not None:
+                px = materialize_module._convert(px, prices_of(c["fx_series_id"]))
+                legs.setdefault((c["fx_series_id"], "multiplier"),
+                                {"procode": c["fx_procode"], "used_by": []})["used_by"].append(c["label"])
+            if c["fx_divisor_series_id"] is not None:
+                px = materialize_module._convert(px, prices_of(c["fx_divisor_series_id"]), divide=True)
+                legs.setdefault((c["fx_divisor_series_id"], "divisor"),
+                                {"procode": c["fx_divisor_procode"], "used_by": []})["used_by"].append(c["label"])
+            line = rebased_line(px, materialize_module._factors(conn, c["entity_id"]), grid, index)
+            out["constituents"].append({
+                "key": "-".join(str(k or 0) for k in key),
+                "label": c["label"], "series_id": c["series_id"], "procode": c["procode"],
+                "field": c["field"], "source": c["source"],
+                "fx_procode": c["fx_procode"], "fx_divisor_procode": c["fx_divisor_procode"],
+                "current": entry["current"], "weight": entry["weight"],
+                "weight_now": drifted.get(c["entity_id"]) if entry["current"] else None,
+                "versions": entry["versions"],
+                "points": [[str(d), v] for d, v in line],
+                "gaps": _gaps_json(quote_gaps(sorted(raw), grid)),
+            })
+        info = _series_labels(conn, sorted({sid for sid, _ in legs}))
+        for (sid, role), leg in sorted(legs.items(), key=lambda kv: (kv[1]["procode"] or "", kv[0][1])):
+            meta = info.get(sid, {})
+            out["conversions"].append({
+                "series_id": sid, "role": role, "procode": leg["procode"],
+                "field": meta.get("field"), "source": meta.get("source"),
+                "used_by": sorted(set(leg["used_by"])),
+                "gaps": _gaps_json(quote_gaps(sorted(prices_of(sid)), grid)),
+            })
+    # The basket in force first, heaviest first; then what earlier versions held.
+    out["constituents"].sort(key=lambda c: (not c["current"], -(c["weight"] or 0.0), c["label"]))
+    return out
+
+
+# ---- The Registry: preview of a basket not saved yet -------------------------
+# What the operator is building, before it becomes a version: each series
+# with the conversion applied to it, and the index those converted prices
+# chain into, day by day. Nothing is written. The arithmetic is the
+# materialization's own (_convert, chain), so the preview and the rebuilt
+# series cannot disagree; only the start differs - the preview is struck
+# at base 100 on the first date of its window, on its own, not chained to
+# the benchmark's earlier versions.
+
+PREVIEW_LOOKBACK_DAYS = 365
+
+
+def _series_labels(conn, series_ids: list[int]) -> dict[int, dict]:
+    if not series_ids:
+        return {}
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT sr.series_id, sr.entity_id, sr.field, sr.source, e.procode
+        FROM series_registry sr JOIN dim_entity e ON e.entity_id = sr.entity_id
+        WHERE sr.series_id = ANY(%s)
+        """, (series_ids,))
+    return {r["series_id"]: r for r in cur.fetchall()}
+
+
+def _optional_id(value) -> int | None:
+    return int(value) if value not in (None, "") else None
+
+
+def preview(payload: dict) -> dict:
+    """
+    The basket in the editor as it would price: per constituent the raw
+    series, the conversion and the converted price; and the index struck
+    at 100 on the first date of the window on which every constituent
+    has a converted price, with its daily change. `rows` newest first.
+
+    `rebalance`: "manual" (the weights are struck on the first date and
+    drift with prices) or "daily" (they are restored on every date, so each
+    day's change is the weighted sum of the constituents' changes) - the
+    same two the editor can save, priced by the same code.
+
+    Weights are normalized by their sum, so a half-typed basket still
+    previews; `weights_ok` says whether they sum to 1 or 100 as a saved
+    version must. A constituent without a weight, or without prices,
+    leaves the index out and `problem` says why - the series table shows
+    either way.
+    """
+    wanted = payload.get("constituents") or []
+    limit = int(payload.get("rows") or 30)
+    daily = payload.get("rebalance") == "daily"
+    out = {"constituents": [], "rows": [], "start": None, "end": None, "dates": 0,
+           "weights_ok": False, "problem": None, "rebalance": "daily" if daily else "manual"}
+    if not wanted:
+        return out
+
+    legs = []
+    for c in wanted:
+        legs.append({"label": str(c.get("label") or "").strip() or f"series {c.get('series_id')}",
+                     "series_id": int(c["series_id"]),
+                     "fx": _optional_id(c.get("fx_series_id")),
+                     "div": _optional_id(c.get("fx_divisor_series_id")),
+                     "weight": c.get("weight")})
+
+    with get_connection() as conn:
+        ids = sorted({i for leg in legs for i in (leg["series_id"], leg["fx"], leg["div"])
+                      if i is not None})
+        info = _series_labels(conn, ids)
+        missing = [i for i in ids if i not in info]
+        if missing:
+            raise ValueError(f"Series {missing[0]} does not exist.")
+        prices = {i: materialize_module._prices(conn, i) for i in ids}
+        factors = {leg["series_id"]: materialize_module._factors(
+            conn, info[leg["series_id"]]["entity_id"]) for leg in legs}
+
+    for leg in legs:
+        raw = prices[leg["series_id"]]
+        px = raw
+        if leg["fx"] is not None:
+            px = materialize_module._convert(px, prices[leg["fx"]])
+        if leg["div"] is not None:
+            px = materialize_module._convert(px, prices[leg["div"]], divide=True)
+        leg["raw"], leg["converted"] = raw, px
+        meta = info[leg["series_id"]]
+        out["constituents"].append({
+            "label": leg["label"], "series_id": leg["series_id"],
+            "procode": meta["procode"], "field": meta["field"], "source": meta["source"],
+            "fx_procode": info[leg["fx"]]["procode"] if leg["fx"] is not None else None,
+            "fx_divisor_procode": info[leg["div"]]["procode"] if leg["div"] is not None else None,
+            "points": len(raw), "converted_points": len(px),
+            "from": str(min(px)) if px else None, "to": str(max(px)) if px else None,
+        })
+
+    empty = [leg["label"] for leg in legs if not leg["converted"]]
+    if empty:
+        out["problem"] = (f"No converted prices for {', '.join(empty)}: the series or its "
+                          "conversion has no data.")
+        return out
+    try:
+        weights = [float(leg["weight"]) for leg in legs]
+    except (TypeError, ValueError):
+        weights = []
+    if len(weights) != len(legs) or any(w <= 0 for w in weights):
+        out["problem"] = "Give every constituent a weight greater than zero to see the index."
+        return out
+    total = sum(weights)
+    out["weights_ok"] = abs(total - 1.0) < 1e-6 or abs(total - 100.0) < 1e-4
+
+    # The window: the last year of quotes, from the first date on which
+    # every constituent already has a converted price.
+    last = max(max(leg["converted"]) for leg in legs)
+    start = max(max(min(leg["converted"]) for leg in legs),
+                last - pd.Timedelta(days=PREVIEW_LOOKBACK_DAYS).to_pytimedelta())
+    period = {"from": start,
+              "method": "fixed_weights" if daily else "buy_and_hold",
+              "rebalance_frequency": "daily" if daily else None,
+              "constituents": [
+        {"label": leg["label"], "weight": w / total, "prices": leg["converted"],
+         "factors": factors[leg["series_id"]], "series_id": leg["series_id"]}
+        for leg, w in zip(legs, weights)]}
+    try:
+        chained = materialize_module.chain(materialize_module.expand_fixed_weights([period]))
+    except ValueError as exc:
+        out["problem"] = str(exc)
+        return out
+
+    raw_dates = {leg["series_id"]: sorted(leg["raw"]) for leg in legs}
+    rows, previous = [], None
+    for r in chained:
+        day = r["date"]
+        cells = []
+        for h in r["holdings"]:
+            sid = h["constituent"]["series_id"]
+            _, raw_px = materialize_module._quote_at(prices[sid], raw_dates[sid], day)
+            cells.append({"raw": raw_px, "converted": h["price"],
+                          "factor": (h["price"] / raw_px) if raw_px else None,
+                          "weight": h["weight"]})
+        rows.append({"date": str(day), "level": r["level"],
+                     "change": (r["level"] / previous - 1.0) if previous else None,
+                     "legs": cells})
+        previous = r["level"]
+    out.update({"start": str(chained[0]["date"]), "end": str(chained[-1]["date"]),
+                "dates": len(rows), "rows": rows[::-1][:limit]})
+    return out

@@ -318,3 +318,89 @@ def test_future_factors_do_not_change_earlier_rows():
     after = chain([{"from": D1, "constituents": [_cf("A", 1.0, A, {D3: 0.5, D4: 0.98})]}])
     for b, a in zip(before[:3], after[:3]):
         assert (b["level"], b["holdings"][0]["units"]) == (a["level"], a["holdings"][0]["units"])
+
+
+# ---- conversion: multiply, divide, ratio ------------------------------------
+
+def test_conversion_multiplies_or_divides_and_forward_fills():
+    from src.pipelines.analytics.benchmark.materialize import _convert
+    d = [dt.date(2026, 1, n) for n in (5, 6, 7, 8)]
+    px = {d[1]: 10.0, d[2]: 20.0, d[3]: 30.0}
+    fx = {d[0]: 4.0, d[2]: 5.0}
+    # The quote of the 5th serves the 6th; the 8th has none of its own.
+    assert _convert(px, fx) == {d[1]: 40.0, d[2]: 100.0, d[3]: 150.0}
+    assert _convert(px, fx, divide=True) == {d[1]: 2.5, d[2]: 4.0, d[3]: 6.0}
+    # A ratio of two series is one after the other: px * a / b.
+    a, b = {d[0]: 6.0}, {d[0]: 3.0}
+    assert _convert(_convert(px, a), b, divide=True) == {d[1]: 20.0, d[2]: 40.0, d[3]: 60.0}
+
+
+def test_conversion_drops_dates_it_cannot_convert():
+    from src.pipelines.analytics.benchmark.materialize import _convert
+    d = [dt.date(2026, 1, n) for n in (5, 6, 7)]
+    px = {d[0]: 10.0, d[1]: 20.0, d[2]: 30.0}
+    # Nothing before the first quote; a zero divisor converts nothing.
+    assert _convert(px, {d[1]: 2.0}) == {d[1]: 40.0, d[2]: 60.0}
+    assert _convert(px, {d[0]: 0.0, d[2]: 3.0}, divide=True) == {d[2]: 10.0}
+
+
+# ---- a version starts where all its constituents have data -------------------
+
+def _days(*ns):
+    return [dt.date(2026, 1, n) for n in ns]
+
+
+def test_a_basket_is_struck_on_the_first_date_all_its_series_quote():
+    from src.pipelines.analytics.benchmark.materialize import chain, start_on_common_dates
+    d = _days(5, 6, 7, 8)
+    early = {d[0]: 10.0, d[1]: 11.0, d[2]: 12.0, d[3]: 12.0}
+    late = {d[2]: 50.0, d[3]: 55.0}
+    periods = start_on_common_dates([{"from": d[0], "version_id": 1, "constituents": [
+        _c("early", 0.5, early), _c("late", 0.5, late)]}])
+    assert periods[0]["from"] == d[2] and periods[0]["effective_from"] == d[0]
+    rows = chain(periods)
+    assert [r["date"] for r in rows] == [d[2], d[3]]
+    assert rows[0]["level"] == pytest.approx(100.0)
+    assert rows[1]["level"] == pytest.approx(105.0)          # half the basket up 10%
+
+
+def test_a_basket_with_data_from_its_date_is_not_moved():
+    from src.pipelines.analytics.benchmark.materialize import start_on_common_dates
+    d = _days(5, 6, 7)
+    px = {d[0]: 10.0, d[1]: 11.0, d[2]: 12.0}
+    periods = start_on_common_dates([{"from": d[1], "constituents": [_c("a", 1.0, px)]}])
+    assert periods[0]["from"] == d[1]
+
+
+def test_a_later_version_waits_for_its_data_and_the_earlier_one_holds_until_then():
+    from src.pipelines.analytics.benchmark.materialize import chain, start_on_common_dates
+    d = _days(5, 6, 7, 8)
+    a = {d[0]: 10.0, d[1]: 11.0, d[2]: 12.1, d[3]: 12.1}
+    b = {d[2]: 20.0, d[3]: 22.0}
+    periods = start_on_common_dates([
+        {"from": d[0], "version_id": 1, "constituents": [_c("a", 1.0, a)]},
+        {"from": d[1], "version_id": 2, "constituents": [_c("b", 1.0, b)]}])
+    assert [p["from"] for p in periods] == [d[0], d[2]]
+    rows = chain(periods)
+    assert [r["level"] for r in rows] == pytest.approx([100.0, 110.0, 121.0, 133.1])
+
+
+def test_a_version_overtaken_before_it_has_data_governs_nothing():
+    from src.pipelines.analytics.benchmark.materialize import start_on_common_dates
+    d = _days(5, 6, 7, 8)
+    late = {d[3]: 20.0}
+    full = {d[0]: 10.0, d[1]: 11.0, d[2]: 12.0, d[3]: 13.0}
+    periods = start_on_common_dates([
+        {"from": d[0], "version_id": 1, "constituents": [_c("late", 1.0, late)]},
+        {"from": d[1], "version_id": 2, "constituents": [_c("full", 1.0, full)]}])
+    assert [p["version_id"] for p in periods] == [2]
+
+
+def test_a_series_without_any_price_still_fails_by_name():
+    from src.pipelines.analytics.benchmark.materialize import chain, start_on_common_dates
+    d = _days(5, 6)
+    periods = start_on_common_dates([{"from": d[0], "constituents": [
+        _c("a", 0.5, {d[0]: 10.0, d[1]: 11.0}), _c("ghost", 0.5, {})]}])
+    assert periods[0]["from"] == d[0]
+    with pytest.raises(ValueError, match="ghost"):
+        chain(periods)
