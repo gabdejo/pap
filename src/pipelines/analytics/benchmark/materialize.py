@@ -18,9 +18,9 @@
 #   - buy_and_hold: weights are the allocation AT effective_from only;
 #     afterwards each holding floats with its price (weights drift).
 #   - fixed_weights: the same allocation is re-struck at every
-#     rebalance boundary (monthly | quarterly | annual: calendar period
-#     starts; daily: every date a constituent quotes) until the next
-#     version takes over.
+#     rebalance boundary (monthly | quarterly | semiannual | annual:
+#     calendar period starts; daily: every date a constituent quotes)
+#     until the next version takes over.
 #   - heuristic: a named rule without a module yet; refused.
 #   - The notional is explicit and unitless: valor_cartera = level,
 #     valor_cuota = level (one quota outstanding), so
@@ -288,17 +288,18 @@ def rebalance_dates(start, end, frequency: str) -> list:
     """
     Calendar boundaries strictly after `start` and at or before `end`
     where a fixed-weights basket is re-struck: the first day of every
-    month, quarter or year. A boundary that is not a trading day is
+    month, quarter, half-year or year. A boundary that is not a trading day is
     fine: chain() forward-fills prices onto it.
     """
-    months = {"monthly": 1, "quarterly": 3, "annual": 12}
+    months = {"monthly": 1, "quarterly": 3, "semiannual": 6, "annual": 12}
     if frequency not in months:
         raise ValueError(
             f"Unknown rebalance frequency {frequency!r}; "
             f"one of {', '.join(sorted(months))}.")
     step = months[frequency]
     # First boundary: the next period start after `start`, aligned to
-    # the calendar (quarters start in Jan/Apr/Jul/Oct, years in Jan).
+    # the calendar (quarters start in Jan/Apr/Jul/Oct, half-years in
+    # Jan/Jul, years in Jan).
     y, m = start.year, start.month
     m = ((m - 1) // step + 1) * step + 1
     while m > 12:
@@ -370,26 +371,72 @@ def _factors(conn, entity_id: int) -> dict:
     return {r["date"]: float(r["factor"]) for r in cur.fetchall()}
 
 
-def _convert(prices: dict, fx: dict) -> dict:
-    """Constituent priced in the index currency: px * fx, forward-filling
-    the FX leg onto the price dates. Dates before the first FX quote
-    are dropped (nothing to convert with)."""
+def _convert(prices: dict, fx: dict, divide: bool = False) -> dict:
+    """Constituent priced in the index currency: px * fx - or px / fx
+    when `divide` - forward-filling the FX leg onto the price dates.
+    Dates before the first FX quote are dropped (nothing to convert
+    with), and so is a date whose divisor is zero."""
     fx_dates = sorted(fx)
     out, i, last_fx = {}, 0, None
     for d in sorted(prices):
         while i < len(fx_dates) and fx_dates[i] <= d:
             last_fx = fx[fx_dates[i]]
             i += 1
-        if last_fx is not None:
+        if last_fx is None:
+            continue
+        if not divide:
             out[d] = prices[d] * last_fx
+        elif last_fx != 0:
+            out[d] = prices[d] / last_fx
     return out
+
+
+def common_start(effective_from, constituents: list[dict]):
+    """
+    The date a basket can first be struck: its effective date, or the
+    first date on which EVERY constituent has a (converted) price when
+    that comes later. A constituent with no prices at all moves nothing:
+    chain() then fails naming it, which is the answer the operator needs.
+    """
+    firsts = [min(c["prices"]) for c in constituents if c["prices"]]
+    if not firsts or len(firsts) != len(constituents):
+        return effective_from
+    return max(effective_from, max(firsts))
+
+
+def start_on_common_dates(periods: list[dict]) -> list[dict]:
+    """
+    Moves each period's start to common_start() and drops a period the
+    next one overtakes (its basket never had common data while it
+    governed). 'effective_from' keeps the declared date on the period.
+    PURE: periods as build_periods() makes them, before the fixed-weights
+    expansion.
+    """
+    moved = [{**p, "effective_from": p["from"],
+              "from": common_start(p["from"], p["constituents"])} for p in periods]
+    kept = []
+    for i, p in enumerate(moved):
+        later = [q["from"] for q in moved[i + 1:]]
+        if later and p["from"] >= min(later):
+            logger.warning(
+                f"version {p.get('version_id')}: no common data before the next "
+                f"version starts ({min(later)}); it governs no date.")
+            continue
+        if p["from"] != p["effective_from"]:
+            logger.info(
+                f"version {p.get('version_id')}: declared from {p['effective_from']}, "
+                f"built from {p['from']} - the first date every constituent has a price.")
+        kept.append(p)
+    return kept
 
 
 def build_periods(conn, portfolio_id: int) -> list[dict]:
     """
     Governing versions -> the plain structures chain() consumes, with
-    the FX leg folded into each constituent's prices and fixed-weights
-    versions expanded into their re-strike periods.
+    the FX leg folded into each constituent's prices, each version
+    started on the first date all its constituents have data
+    (start_on_common_dates) and fixed-weights versions expanded into
+    their re-strike periods.
     """
     versions = definitions.governing_versions(conn, portfolio_id)
     if not versions:
@@ -419,8 +466,13 @@ def build_periods(conn, portfolio_id: int) -> list[dict]:
         constituents = []
         for c in definitions.constituents(conn, v["version_id"]):
             px = prices_of(c["series_id"])
+            # Conversion factor = fx / fx_divisor, a missing side read as 1:
+            # a quote that runs the other way (1 / rate) or a ratio of two
+            # series (ACWI / QQQ).
             if c["fx_series_id"] is not None:
                 px = _convert(px, prices_of(c["fx_series_id"]))
+            if c["fx_divisor_series_id"] is not None:
+                px = _convert(px, prices_of(c["fx_divisor_series_id"]), divide=True)
             constituents.append({
                 "label": c["label"], "weight": float(c["weight"]),
                 "prices": px, "factors": factors_of(c["entity_id"]),
@@ -432,7 +484,27 @@ def build_periods(conn, portfolio_id: int) -> list[dict]:
             "rebalance_frequency": v["rebalance_frequency"],
             "constituents": constituents,
         })
-    return expand_fixed_weights(periods)
+    return expand_fixed_weights(start_on_common_dates(periods))
+
+
+def opening_period(periods: list[dict], from_date) -> dict | None:
+    """
+    The period a partial rebuild from `from_date` opens with: the last one
+    BUILT at or before it. None when the date precedes every built start
+    although a version is already declared by then - that version's basket
+    had no common data yet (start_on_common_dates moved its start), so
+    nothing is stored before the chain's first date and the rebuild is the
+    whole chain. ValueError when no version is declared by `from_date`.
+    PURE: periods as build_periods() makes them.
+    """
+    built = [p for p in periods if p["from"] <= from_date]
+    if built:
+        return built[-1]
+    declared = min(p.get("effective_from", p["from"]) for p in periods)
+    if declared <= from_date:
+        return None
+    raise ValueError(
+        f"No version governs {from_date}: the first effective date is {declared}.")
 
 
 def _anchor(conn, series_id: int, day) -> tuple:
@@ -451,7 +523,8 @@ def materialize(conn, portfolio_id: int, from_date=None) -> dict:
 
     from_date=None rebuilds the whole chain from the first version
     (base 100). With a date, the periods from the one governing that
-    date onward are rebuilt, anchored at the level already stored for
+    date onward (opening_period: by the date each was BUILT from, not
+    the one it declares) are rebuilt, anchored at the level already stored for
     that date (regenerate from the changed version's effective_from
     forward; earlier rows stay) - the result equals a full rebuild
     because the stored dates are the union of constituent dates, so
@@ -468,15 +541,15 @@ def materialize(conn, portfolio_id: int, from_date=None) -> dict:
 
     periods = build_periods(conn, portfolio_id)
     base = BASE_LEVEL
+    first = opening_period(periods, from_date) if from_date is not None else None
+    if from_date is not None and first is None:
+        logger.info(
+            f"{bench['procode']}: {from_date} is declared but precedes the first built "
+            f"date ({periods[0]['from']}); rebuilding the whole chain.")
+        from_date = None
     if from_date is not None:
         # The period governing from_date opens the rebuild, struck at
         # the stored level there.
-        keep = [p for p in periods if p["from"] <= from_date]
-        if not keep:
-            raise ValueError(
-                f"No version governs {from_date}: the first effective date is "
-                f"{periods[0]['from']}.")
-        first = keep[-1]
         anchor_date, anchor = _anchor(conn, series_id, first["from"])
         if anchor is None:
             raise ValueError(

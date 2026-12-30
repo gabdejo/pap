@@ -179,6 +179,38 @@ def test_append_only_refusals_that_need_rows(conn, two_versions):
     assert definitions.versions(conn, other["portfolio_id"]) == []
 
 
+def test_a_divisor_is_refused_once_a_tracking_error_history_is_stored(conn, two_versions):
+    """The ex-ante model stops on a conversion with a divisor: a version
+    that brings one would break the scheduled run that extends the history."""
+    f = two_versions
+    pid = f["bench"]["portfolio_id"]
+    basket = [{"label": "A", "series_id": f["a"]["series_id"], "weight": 100,
+               "fx_divisor_series_id": f["b"]["series_id"]}]
+    header = dict(effective_from=D4, method="buy_and_hold", change_type="rebalance",
+                  reason="Quoted the other way")
+
+    # Never measured against: the divisor is the operator's to use.
+    other = definitions.ensure_benchmark(conn, "TEST_FREE", "Never measured")
+    definitions.add_version(conn, other["portfolio_id"], **{**header, "change_type": "initial"},
+                            constituents=basket)
+
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO dim_portfolio (procode, source, display_name, portfolio_type, base_currency, status) "
+        "VALUES ('TEST_TE_FUND', 'fms', 'A fund', 'own_account', 'PEN', 'active') RETURNING portfolio_id")
+    cur.execute(
+        "INSERT INTO fact_tracking_error (portfolio_id, benchmark_portfolio_id, date, "
+        "window_days, te, te_zero_vol) VALUES (%s, %s, %s, 250, 0.01, 0.01)",
+        (cur.fetchone()["portfolio_id"], pid, D3))
+    with pytest.raises(ValueError, match="stored tracking error history.*'A'"):
+        definitions.add_version(conn, pid, **header, constituents=basket)
+    assert len(definitions.versions(conn, pid)) == 2                     # nothing was written
+    # The same basket converted with a multiplier goes through.
+    definitions.add_version(conn, pid, **header, constituents=[
+        {"label": "A", "series_id": f["a"]["series_id"], "weight": 100,
+         "fx_series_id": f["b"]["series_id"]}])
+
+
 def test_materialize_writes_levels_valuation_and_versioned_holdings(conn, two_versions):
     f = two_versions
     pid = f["bench"]["portfolio_id"]
@@ -272,6 +304,77 @@ def test_partial_rebuild_from_a_date_matches_the_full_one(conn, two_versions):
     assert partial["level"] == full["level"]
     with pytest.raises(ValueError, match="No version governs"):
         materialize(conn, pid, from_date=dt.date(2025, 12, 31))
+
+
+@pytest.fixture
+def late_basket(conn):
+    """TEST_LATE: v1 declared on D1 on a series that only quotes from D2;
+    v2 declared on D2 on a series that only quotes from D4. Each governs
+    from the first date its basket has data, not from the date it declares."""
+    a = _priced_series(conn, "TEST_LATE_A", {D2: 10, D3: 11, D4: 12})
+    b = _priced_series(conn, "TEST_LATE_B", {D4: 50})
+    bench = definitions.ensure_benchmark(conn, "TEST_LATE", "Late baskets")
+    v1 = definitions.add_version(
+        conn, bench["portfolio_id"], effective_from=D1, method="buy_and_hold",
+        change_type="initial", reason="Launch",
+        constituents=[{"label": "A", "series_id": a["series_id"], "weight": 100}])
+    v2 = definitions.add_version(
+        conn, bench["portfolio_id"], effective_from=D2, method="buy_and_hold",
+        change_type="constituent_change", reason="B replaces A", supersedes_version_id=v1,
+        constituents=[{"label": "B", "series_id": b["series_id"], "weight": 100}])
+    return {"bench": bench, "v1": v1, "v2": v2}
+
+
+def test_the_version_in_force_is_the_one_the_holdings_were_struck_under(conn, late_basket):
+    pid = late_basket["bench"]["portfolio_id"]
+    v1, v2 = late_basket["v1"], late_basket["v2"]
+
+    def on(day):
+        v = definitions.version_on(conn, pid, day)
+        return v and v["version_id"]
+
+    def between(start, end):
+        return [v["version_id"] for v in definitions.versions_between(conn, pid, start, end)]
+
+    # Not materialized yet: the declared dates are all there is.
+    assert [on(D1), on(D3), on(dt.date(2025, 12, 31))] == [v1, v2, None]
+    assert between(D1, D4) == [v1, v2]
+
+    materialize(conn, pid)
+    # v2 is declared from D2 but prices nothing until D4: v1 is in force
+    # through D3, and a window that ends there holds v1's basket alone.
+    assert [on(D2), on(D3), on(D4), on(str(D3))] == [v1, v1, v2, v1]
+    assert between(D2, D3) == [v1] and between(D2, D4) == [v1, v2] and between(D4, D4) == [v2]
+    # Before the first built date the declared one is named.
+    assert on(D1) == v1
+    assert "support_doc" in definitions.version_on(conn, pid, D1)       # the full row, either way
+
+
+def test_a_partial_rebuild_from_a_declared_date_before_the_data_is_the_whole_chain(conn, late_basket):
+    pid = late_basket["bench"]["portfolio_id"]
+    full = materialize(conn, pid)
+    assert full["from"] == D2                                  # declared D1, built from D2
+    again = materialize(conn, pid, from_date=D1)
+    assert (again["from"], again["to"], again["level"]) == (full["from"], full["to"], full["level"])
+    assert again["levels_written"] == 0 and again["stale_levels"] == 0
+    # v2's declared date: v1 still prices it, so the rebuild opens with v1.
+    assert materialize(conn, pid, from_date=D2)["from"] == D2
+    with pytest.raises(ValueError, match="first effective date is 2026-01-05"):
+        materialize(conn, pid, from_date=dt.date(2025, 12, 31))
+
+
+def test_every_frequency_a_version_can_declare_is_one_the_table_accepts(conn, two_versions):
+    """The CHECK lives in a schema file of its own; a frequency added to
+    FREQUENCIES and not to it would fail on the insert, not at validation."""
+    f = two_versions
+    for frequency in definitions.FREQUENCIES:
+        definitions.add_version(
+            conn, f["bench"]["portfolio_id"], effective_from=D4, method="fixed_weights",
+            rebalance_frequency=frequency, change_type="methodology", reason=f"{frequency} weights",
+            constituents=[{"label": "A", "series_id": f["a"]["series_id"], "weight": 100}])
+    stored = [v["rebalance_frequency"] for v in definitions.versions(conn, f["bench"]["portfolio_id"])]
+    assert stored[2:] == list(definitions.FREQUENCIES)
+    materialize(conn, f["bench"]["portfolio_id"])          # the last one governs D4: annual
 
 
 def test_heuristic_is_refused_before_writing(conn, two_versions):

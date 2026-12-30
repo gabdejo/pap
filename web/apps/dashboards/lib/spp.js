@@ -10,6 +10,7 @@
 // ---------------------------------------------------------------------------
 
 import { BASE } from './api';
+import { chartTheme } from './theme';
 
 // Absolute URL for download links (CSV/XLSX) that bypass fetch.
 export const apiUrl = (path) => `${BASE}${path}`;
@@ -43,6 +44,17 @@ export const houseFirst = (cfg, list) => {
     ? [house, ...list.filter((a) => a !== house)]
     : [...list];
 };
+
+// Short names for the labels at the end of the lines: the first three
+// letters of an AFP (HAB, INT, PRI, PRO - "PROFUTURO F3" is PRO too) and,
+// for a benchmark, BMK plus the fund type it is assigned to (BMK3). Several
+// benchmarks of one fund in the same chart take a letter (BMK3a, BMK3b).
+export const shortAfp = (name) => String(name || '').replace(/ F\d$/, '').slice(0, 3).toUpperCase();
+export const shortBenchmark = (fund, index = 0, count = 1) =>
+  `BMK${fund ?? ''}${count > 1 ? String.fromCharCode(97 + index) : ''}`;
+// The benchmark's line: black. On the dark theme black does not show
+// against the background, so there it takes the theme's text color.
+export const benchmarkInk = (paper = false) => (paper ? '#000000' : chartTheme().text);
 
 export const afpOf = (cfg, afp) => (cfg?.afps || []).find((a) => a.name === afp);
 export const operates = (cfg, afp, fund) => {

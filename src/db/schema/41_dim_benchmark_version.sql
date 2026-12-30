@@ -30,7 +30,8 @@
 --                              drift with prices until the next version
 --               fixed_weights  weights restored every rebalance_frequency
 --                              (monthly | quarterly | annual; 'daily'
---                              is added by 50_benchmark_rebalance_daily.sql)
+--                              and 'semiannual' are added by
+--                              50_benchmark_rebalance_daily.sql)
 --               heuristic      a named rule; reserved, not materialized
 --   change_type initial | rebalance | methodology | constituent_change
 --               | correction

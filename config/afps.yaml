@@ -29,7 +29,9 @@ afps:
   - key: habitat
     name: HABITAT
     aliases: [HABITAT, AFP HABITAT, "HÁBITAT", "AFP HÁBITAT"]
-    color: "#c50331"
+    # A gray, not Habitat's own crimson: next to the house's red the two
+    # read as one line. Dark enough for paper, light enough for the dark theme.
+    color: "#6f7783"
   - key: integra
     name: INTEGRA
     aliases: [INTEGRA, AFP INTEGRA]

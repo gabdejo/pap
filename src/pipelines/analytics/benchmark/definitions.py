@@ -49,7 +49,7 @@ PORTFOLIO_TYPE = "benchmark"
 LEVEL_FIELD = "PX_LAST"
 LEVEL_DOMAIN = "prices"
 METHODS = ("buy_and_hold", "fixed_weights", "heuristic")
-FREQUENCIES = ("daily", "monthly", "quarterly", "annual")
+FREQUENCIES = ("daily", "monthly", "quarterly", "semiannual", "annual")
 CHANGE_TYPES = ("initial", "rebalance", "methodology", "constituent_change",
                 "correction")
 
@@ -205,12 +205,16 @@ def validate_version(effective_from, method: str, change_type: str, reason,
     sum 1 (60/30/10 == 0.6/0.3/0.1 is accepted; anything that sums to
     neither 1 nor 100 is a typo, not a convention).
 
-    constituents: [{'label', 'series_id', 'weight', 'fx_series_id'?}]
+    constituents: [{'label', 'series_id', 'weight', 'fx_series_id'?,
+                    'fx_divisor_series_id'?}] - the conversion factor is
+    level(fx_series_id) / level(fx_divisor_series_id), a missing side
+    read as 1.
 
     Refuses, naming the problem: a blank reason, an unknown method or
     change_type, a rebalance frequency without fixed weights or fixed
     weights without one, a future effective date, an empty basket, a
-    blank label, a non-positive weight, a repeated series.
+    blank label, a non-positive weight, a repeated series, a conversion
+    that multiplies and divides by the same series.
     """
     reason = str(reason or "")
     if not reason.strip():
@@ -260,8 +264,14 @@ def validate_version(effective_from, method: str, change_type: str, reason,
         seen.add(series_id)
         fx = c.get("fx_series_id")
         fx_series_id = int(fx) if fx not in (None, "") else None
+        div = c.get("fx_divisor_series_id")
+        fx_divisor_series_id = int(div) if div not in (None, "") else None
+        if fx_series_id is not None and fx_series_id == fx_divisor_series_id:
+            raise ValueError(
+                f"The conversion of '{label}' multiplies and divides by the same series.")
         cleaned.append({"label": label, "series_id": series_id, "weight": weight,
-                        "fx_series_id": fx_series_id})
+                        "fx_series_id": fx_series_id,
+                        "fx_divisor_series_id": fx_divisor_series_id})
         total += weight
 
     if not (abs(total - 1.0) < 1e-6 or abs(total - 100.0) < 1e-4):
@@ -292,7 +302,12 @@ def add_version(conn, portfolio_id: int, *, effective_from, method: str,
     must exist and none may be the benchmark's own level series (an
     index that holds itself recomposes on every rebuild, drifting a
     little further each time with nothing to notice); the superseded
-    version, when named, must belong to the same benchmark.
+    version, when named, must belong to the same benchmark; and a
+    conversion with a divisor is refused once the benchmark has a stored
+    tracking error history - the ex-ante model prices a leg with one FX
+    series whose return is added and stops on a divisor
+    (tracking_error/data.py), so the scheduled run that extends the
+    history would fail on it every day.
     """
     bench = benchmark(conn, portfolio_id)
     if bench is None:
@@ -316,11 +331,24 @@ def add_version(conn, portfolio_id: int, *, effective_from, method: str,
                 f"of {bench['procode']}.")
 
     cur = conn.cursor()
+    divided = [c["label"] for c in v["constituents"] if c["fx_divisor_series_id"] is not None]
+    if divided:
+        cur.execute(
+            "SELECT 1 FROM fact_tracking_error WHERE benchmark_portfolio_id = %s LIMIT 1",
+            (portfolio_id,))
+        if cur.fetchone() is not None:
+            raise ValueError(
+                f"{bench['procode']} has a stored tracking error history, and the tracking "
+                f"error does not model a conversion that divides ('{divided[0]}'): with this "
+                "version the scheduled run could not extend it. Convert with a series quoted "
+                "the other way, as a multiplier.")
     own = bench["series_id"]
     for c in v["constituents"]:
         legs = [(c["series_id"], c["label"])]
         if c["fx_series_id"] is not None:
             legs.append((c["fx_series_id"], f"FX of {c['label']}"))
+        if c["fx_divisor_series_id"] is not None:
+            legs.append((c["fx_divisor_series_id"], f"FX divisor of {c['label']}"))
         for series_id, name in legs:
             if own is not None and series_id == own:
                 raise ValueError(
@@ -345,10 +373,11 @@ def add_version(conn, portfolio_id: int, *, effective_from, method: str,
         cur.execute(
             """
             INSERT INTO benchmark_constituent
-                (version_id, series_id, label, weight, fx_series_id)
-            VALUES (%s, %s, %s, %s, %s)
+                (version_id, series_id, label, weight, fx_series_id, fx_divisor_series_id)
+            VALUES (%s, %s, %s, %s, %s, %s)
             """,
-            (version_id, c["series_id"], c["label"], c["weight"], c["fx_series_id"]))
+            (version_id, c["series_id"], c["label"], c["weight"], c["fx_series_id"],
+             c["fx_divisor_series_id"]))
     logger.info(
         f"{bench['procode']}: version {version_id} ({v['change_type']}, {v['method']}) "
         f"effective {v['effective_from']} with {len(v['constituents'])} constituent(s).")
@@ -393,16 +422,79 @@ def governing_versions(conn, portfolio_id: int) -> list[dict]:
     return cur.fetchall()
 
 
+def version_on(conn, portfolio_id: int, day) -> dict | None:
+    """
+    The version whose basket prices the benchmark on `day`: the one the
+    holdings materialized at or before it were struck under. A version
+    governs from the first date every series of its basket has data
+    (materialize.start_on_common_dates), which can be later than the
+    effective_from it declares, so the declared date alone names a version
+    before it prices anything. Every reader that asks "which basket is in
+    force" asks here. Without holdings at or before the day (never
+    materialized, or the day precedes the first built date) it falls back
+    on the declared dates. None when no version reaches `day`.
+    """
+    if isinstance(day, str):
+        day = dt.date.fromisoformat(day)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT version_id FROM vw_positions_model_current
+        WHERE portfolio_id = %s AND date <= %s
+        ORDER BY date DESC, version_id DESC LIMIT 1
+        """,
+        (portfolio_id, day))
+    struck = cur.fetchone()
+    by_id = {v["version_id"]: v for v in versions(conn, portfolio_id)}
+    if struck is not None and struck["version_id"] in by_id:
+        return by_id[struck["version_id"]]
+    declared = [v for v in governing_versions(conn, portfolio_id) if v["effective_from"] <= day]
+    return by_id[declared[-1]["version_id"]] if declared else None
+
+
+def versions_between(conn, portfolio_id: int, start, end) -> list[dict]:
+    """
+    The versions whose basket prices some date of [start, end], oldest
+    first: the ones holdings were struck under inside the window, the one
+    in force at its end last (version_on). Falls back on the declared
+    dates when nothing is materialized in the window.
+    """
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT version_id, MIN(date) AS first FROM vw_positions_model_current
+        WHERE portfolio_id = %s AND date BETWEEN %s AND %s
+        GROUP BY version_id ORDER BY MIN(date), version_id
+        """,
+        (portfolio_id, start, end))
+    order = [r["version_id"] for r in cur.fetchall()]
+    by_id = {v["version_id"]: v for v in versions(conn, portfolio_id)}
+    if order:
+        return [by_id[i] for i in order if i in by_id]
+    governing = governing_versions(conn, portfolio_id)
+    in_force = [v for v in governing if v["effective_from"] <= start]
+    declared = (in_force[-1:] or governing[:1]) + [
+        v for v in governing if start < v["effective_from"] <= end]
+    return [by_id[v["version_id"]] for v in declared]
+
+
 def constituents(conn, version_id: int) -> list[dict]:
-    """The basket of one version, with the entity behind each series."""
+    """The basket of one version, with the entity behind each series and
+    the procode of each side of the conversion (None when not used)."""
     cur = conn.cursor()
     cur.execute(
         """
         SELECT c.version_id, c.series_id, c.label, c.weight, c.fx_series_id,
-               sr.entity_id, e.procode, sr.field, sr.source
+               c.fx_divisor_series_id,
+               sr.entity_id, e.procode, sr.field, sr.source,
+               fe.procode AS fx_procode, de.procode AS fx_divisor_procode
         FROM benchmark_constituent c
         JOIN series_registry sr ON sr.series_id = c.series_id
         JOIN dim_entity e ON e.entity_id = sr.entity_id
+        LEFT JOIN series_registry fs ON fs.series_id = c.fx_series_id
+        LEFT JOIN dim_entity fe ON fe.entity_id = fs.entity_id
+        LEFT JOIN series_registry dsr ON dsr.series_id = c.fx_divisor_series_id
+        LEFT JOIN dim_entity de ON de.entity_id = dsr.entity_id
         WHERE c.version_id = %s
         ORDER BY c.label
         """,
@@ -462,7 +554,8 @@ def define(conn, spec: dict) -> dict:
                    "change_type", "reason", "support_doc"?, "recorded_by"?,
                    "supersedes_version_id"?,
                    "constituents": [{"label", "series": <ref>, "weight",
-                                     "fx_series"?: <ref>}]}}
+                                     "fx_series"?: <ref>,
+                                     "fx_divisor_series"?: <ref>}]}}
     where <ref> is a series_id or {"procode", "field"?, "source"}.
     Returns {'portfolio_id', 'version_id', ...benchmark row}.
     """
@@ -474,11 +567,14 @@ def define(conn, spec: dict) -> dict:
     constituents = []
     for c in version.get("constituents") or []:
         fx = c.get("fx_series")
+        div = c.get("fx_divisor_series")
         constituents.append({
             "label": c.get("label"),
             "series_id": resolve_series_id(conn, c.get("series")),
             "weight": c.get("weight"),
             "fx_series_id": resolve_series_id(conn, fx) if fx not in (None, "") else None,
+            "fx_divisor_series_id": (resolve_series_id(conn, div)
+                                     if div not in (None, "") else None),
         })
     version_id = add_version(
         conn, bench["portfolio_id"],

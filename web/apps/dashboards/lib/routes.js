@@ -33,6 +33,10 @@ export const MODULES = [
     { href: '/benchmarks/libro/', label: 'Book', fund: true, fundAll: true },
     { href: '/benchmarks/registro/', label: 'Registry' },
   ] },
+  // The sheet carries its own fund and control date: the pill shows the view only.
+  { base: '/factsheets/', label: 'Factsheets', views: [
+    { href: '/factsheets/', label: 'Builder' },
+  ] },
 ];
 
 const trimSlash = (href) => href.replace(/\/$/, '');

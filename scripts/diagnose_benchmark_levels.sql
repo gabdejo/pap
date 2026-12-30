@@ -6,13 +6,14 @@
 --
 -- How the level is built (analytics/benchmark/materialize.py):
 --   level(d) = SUM over constituents of units * price
---   price    = raw series price * FX series level (when the leg has
---              one), both forward-filled onto the date
+--   price    = raw series price * FX series level / FX divisor series
+--              level (each side when the constituent has it), all
+--              forward-filled onto the date
 --   units    = weight * level / price at the strike, then FIXED until
 --              the next strike. They change only when
 --                - a new version takes over (version_id changes),
 --                - a fixed_weights basket re-strikes: the 1st calendar
---                  day of the month / quarter / year, not the last
+--                  day of the month / quarter / half-year / year, not the last
 --                  business day,
 --                - the constituent quotes ex-dividend or ex-split:
 --                  units / factor (the dividend is reinvested in the
@@ -28,8 +29,9 @@
 --   - rebalance on the last business day by hand vs the 1st here;
 --   - return of a day computed with that day's weights instead of
 --     the previous day's (query 3 uses the previous day's);
---   - an FX or price gap forward-filled here (raw_price / fx_price
---     NULL on the date) vs skipped or interpolated by hand.
+--   - an FX or price gap forward-filled here (raw_price / fx_price /
+--     fx_divisor_price NULL on the date) vs skipped or interpolated by
+--     hand.
 -- ---------------------------------------------------------------
 
 -- 1. Level per date, with the checks: sum_mv = level, sum_weight = 1.
@@ -62,8 +64,10 @@ ORDER BY l.date;
 
 -- 2. Holdings behind each level. units_ratio = 1 means held; anything
 --    else is a re-strike, a version change, or an ex-date (1 / factor).
---    raw_price / fx_price are NULL when the date had no quote and the
---    last one was carried forward.
+--    raw_price / fx_price / fx_divisor_price are NULL when the date had
+--    no quote and the last one was carried forward. converted_price is
+--    raw * fx / fx_divisor on the dates all the sides quote, to set
+--    against price.
 WITH bench AS (
     SELECT portfolio_id FROM dim_portfolio
     WHERE procode = :procode AND portfolio_type = 'benchmark'
@@ -87,6 +91,11 @@ SELECT h.date, h.version_id, bc.label, e.procode,
        h.units, h.price, h.market_value_pen, h.weight,
        raw.price                               AS raw_price,
        fx.price                                AS fx_price,
+       fxd.price                               AS fx_divisor_price,
+       raw.price * CASE WHEN bc.fx_series_id IS NULL THEN 1 ELSE fx.price END
+                 / NULLIF(CASE WHEN bc.fx_divisor_series_id IS NULL THEN 1
+                               ELSE fxd.price END, 0)
+                                               AS converted_price,
        f.factor                                AS factor_today,
        h.units / NULLIF(h.units_prev, 0)       AS units_ratio,
        h.price / NULLIF(h.price_prev, 0) - 1   AS price_return,
@@ -97,6 +106,7 @@ JOIN benchmark_constituent bc ON bc.version_id = h.version_id
 JOIN series_registry sr       ON sr.series_id = bc.series_id AND sr.entity_id = h.entity_id
 LEFT JOIN fact_prices raw     ON raw.series_id = bc.series_id AND raw.date = h.date
 LEFT JOIN fact_prices fx      ON fx.series_id = bc.fx_series_id AND fx.date = h.date
+LEFT JOIN fact_prices fxd     ON fxd.series_id = bc.fx_divisor_series_id AND fxd.date = h.date
 LEFT JOIN factors f           ON f.entity_id = h.entity_id AND f.date = h.date
 WHERE h.date BETWEEN :date_from AND :date_to
 ORDER BY h.date, bc.label;

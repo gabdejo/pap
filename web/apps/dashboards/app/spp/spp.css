@@ -64,6 +64,9 @@
 .spp-windows tbody tr.spp-block:first-child td { border-top: none; }
 .spp-windows th.spp-afp, .spp-windows td.spp-afp { text-align: left; }
 .spp-windows tr.spp-house td { font-weight: 700; }
+/* The return windows, relative and absolute: a figure above zero reads in
+   the text's ink, so red alone marks what is below. */
+.spp-grid-windows td.pos { color: var(--text-primary); }
 /* Benchmark rows inside a fund's block: an index, not an AFP. */
 .spp-windows tr.spp-benchmark td.spp-afp { font-style: italic; color: var(--text-secondary); }
 .spp-windows tr.spp-benchmark td { border-top: 1px dashed var(--s4); }

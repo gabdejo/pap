@@ -131,3 +131,19 @@ def test_unassigned_or_unmaterialized_benchmarks_add_no_rows(conn):
     assert absolute[0]["values"]["level"] is None     # assigned, nothing printed yet: a dash
     assert all(v is None for v in relative[0]["values"].values())
     assert levels[0]["values"]["t"] is None
+
+
+@needs_db
+def test_the_benchmark_control_date_is_the_asked_day_capped_at_the_index(conn):
+    # A day asked for snaps to the fund's grid and never runs past the
+    # index's last level; with no day it is the latest date both have.
+    from web.api.services.benchmarks import _control
+    d1, d2, d3, d4 = (dt.date(2026, 1, d) for d in (5, 6, 7, 8))
+    bench = definitions.ensure_benchmark(conn, "TEST_CONTROL_DAY", "Control day")
+    grid = [d1, d2, d4]
+    assert _control(conn, bench["series_id"], grid, d3) == d2      # no level at all: the grid
+    assert _control(conn, bench["series_id"], grid, dt.date(2025, 12, 31)) is None
+    _levels(conn, bench["series_id"], {d1: 100, d2: 101, d3: 102})
+    assert _control(conn, bench["series_id"], grid) == d2          # the index stops at d3
+    assert _control(conn, bench["series_id"], grid, str(d4)) == d2
+    assert _control(conn, bench["series_id"], grid, d1) == d1

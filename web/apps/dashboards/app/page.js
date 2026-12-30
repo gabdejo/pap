@@ -85,6 +85,7 @@ const MODULES = [
   { key: 'spp', name: 'SPP Unit Value', href: '/spp/', status: 'Daily · SBS source', live: true },
   { key: 'benchmarks', name: 'Benchmarks', href: '/benchmarks/', status: 'Composite indices · versions', live: true },
   { key: 'risk', name: 'Risk', href: '/risk/', status: 'Tracking error · what-if calculator', live: true },
+  { key: 'factsheets', name: 'Factsheets', href: '/factsheets/', status: 'Build a sheet from the platform · PDF', live: true },
 ];
 
 export default function Home() {

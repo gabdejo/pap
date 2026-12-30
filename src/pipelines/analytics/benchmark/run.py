@@ -131,10 +131,28 @@ def stale_legs(legs: list[dict], last_dates: dict, expected_of) -> list[dict]:
     return out
 
 
+def constituent_legs(benchmark: str, constituents: list[dict]) -> list[dict]:
+    """The series a basket is priced with, one leg each: the constituent's
+    price and both sides of its conversion (the multiplier and the
+    divisor). Pure. A stale divisor carries its last value forward just as
+    a stale price does, so it holds the benchmark back the same way."""
+    legs = []
+    for c in constituents:
+        legs.append({"benchmark": benchmark, "label": c["label"], "series_id": c["series_id"]})
+        if c["fx_series_id"] is not None:
+            legs.append({"benchmark": benchmark, "label": f"{c['label']} FX",
+                         "series_id": c["fx_series_id"]})
+        if c.get("fx_divisor_series_id") is not None:
+            legs.append({"benchmark": benchmark, "label": f"{c['label']} FX divisor",
+                         "series_id": c["fx_divisor_series_id"]})
+    return legs
+
+
 def stale_constituents(today: date | None = None) -> list[dict]:
     """
-    Every price and FX leg of the version in force today, over the
-    active benchmarks, that does not hold its expected date. Empty when
+    Every price and conversion leg (multiplier and divisor) of the version
+    in force today, over the active benchmarks, that does not hold its
+    expected date. Empty when
     every benchmark can be materialized complete. A constituent that is
     itself a benchmark (source 'model') is skipped: its level is what
     materialization produces, in the same run.
@@ -151,12 +169,8 @@ def stale_constituents(today: date | None = None) -> list[dict]:
                          if v["effective_from"] <= today]
             if not governing:
                 continue
-            for c in definitions.constituents(conn, governing[-1]["version_id"]):
-                legs.append({"benchmark": bench["procode"], "label": c["label"],
-                             "series_id": c["series_id"]})
-                if c["fx_series_id"] is not None:
-                    legs.append({"benchmark": bench["procode"], "label": f"{c['label']} FX",
-                                 "series_id": c["fx_series_id"]})
+            legs += constituent_legs(
+                bench["procode"], definitions.constituents(conn, governing[-1]["version_id"]))
         if not legs:
             return []
         cur = conn.cursor()

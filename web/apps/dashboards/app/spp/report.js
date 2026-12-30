@@ -22,8 +22,9 @@
 'use client';
 
 import { apiGet } from '../../lib/api';
+import { endLabels, labelValue } from '../../lib/endLabels';
 import {
-  alphaOf, fDate, fmtReturn, operates, houseFirst, shownValue,
+  alphaOf, fDate, fmtReturn, operates, houseFirst, shownValue, shortAfp, shortBenchmark,
 } from '../../lib/spp';
 
 // Proportion of each chart: two per A4 portrait page, with title.
@@ -32,9 +33,7 @@ const HEIGHT_PX = 900;
 
 // Tones for paper: distinct from each other and legible on white.
 const TONES = ['#1f2933', '#6b7c93', '#a7b1bd', '#cfd5db'];
-const HOUSE_RED = [208, 43, 31];
 const HOUSE_SHADE = [253, 234, 232];
-const GREEN = [22, 140, 90];
 const RED = [190, 40, 40];
 const GRAY = [90, 90, 90];
 
@@ -63,15 +62,36 @@ function paperLayout(title, subtitle) {
   };
 }
 
-async function alphaImage(Plotly, { series, house, cfg, title, subtitle }) {
+async function alphaImage(Plotly, { series, house, cfg, title, subtitle, fund }) {
   const curves = alphaOf(series, house);
   if (!curves.length) return null;
-  const order = houseFirst(cfg, curves.map((c) => c.afp)).filter((a) => a !== house);
-  const data = curves.map((c) => ({
-    x: c.x, y: c.y, type: 'scatter', mode: 'lines', name: c.afp,
-    line: { color: TONES[order.indexOf(c.afp) % TONES.length], width: 2.2 },
-  }));
-  return Plotly.toImage({ data, layout: paperLayout(title, subtitle) },
+  // The competitors in tones of gray; a benchmark in black, dashed.
+  const benchmarks = series.filter((s) => s.benchmark).map((s) => s.afp);
+  const order = houseFirst(cfg, curves.map((c) => c.afp))
+    .filter((a) => a !== house && !benchmarks.includes(a));
+  const data = curves.map((c) => {
+    const bench = benchmarks.indexOf(c.afp);
+    return {
+      x: c.x, y: c.y, type: 'scatter', mode: 'lines', name: c.afp,
+      short: bench >= 0 ? shortBenchmark(fund, bench, benchmarks.length) : shortAfp(c.afp),
+      line: bench >= 0 ? { color: '#000000', width: 2.2, dash: 'dash' }
+        : { color: TONES[order.indexOf(c.afp) % TONES.length], width: 2.2 },
+    };
+  });
+  // The name and the last value at the end of every line, as on screen:
+  // the legend goes, the labels say what it said.
+  const layout = paperLayout(title, subtitle);
+  const labels = endLabels(data, {
+    plotPx: HEIGHT_PX - layout.margin.t - layout.margin.b, value: labelValue(1, ' bps', true),
+    size: 22, charPx: 0.56, shift: 10, pad: 16, includeY: [0] });
+  if (labels.annotations.length) {
+    layout.showlegend = false;
+    layout.annotations = labels.annotations;
+    layout.margin = { ...layout.margin, r: Math.max(layout.margin.r, labels.margin), b: 70 };
+    layout.yaxis = { ...layout.yaxis, range: labels.yRange };
+    if (labels.xRange) layout.xaxis = { ...layout.xaxis, range: labels.xRange };
+  }
+  return Plotly.toImage({ data, layout },
     // scale 1.2 is enough to print; at 1.5 and uncompressed, eight charts
     // made a 40 MB PDF.
     { format: 'png', width: WIDTH_PX, height: HEIGHT_PX, scale: 1.2 });
@@ -157,13 +177,13 @@ export async function generateReport({ cfg, windows }) {
       if (m.isHouse) {
         d.cell.styles.fontStyle = 'bold';
         d.cell.styles.fillColor = HOUSE_SHADE;
-        if (col === 1) d.cell.styles.textColor = HOUSE_RED;
       }
+      // As on screen: the house's name and every figure above zero in the
+      // text's ink; red alone marks a figure below.
       if (col >= 2) {
         const c = cols[col - 2];
         const n = Number(shownValue(m.r.values[c[0]], c[2]));
-        if (Number.isFinite(n) && n > 0) d.cell.styles.textColor = GREEN;
-        else if (Number.isFinite(n) && n < 0) d.cell.styles.textColor = RED;
+        if (Number.isFinite(n) && n < 0) d.cell.styles.textColor = RED;
       }
     },
   });
@@ -187,7 +207,7 @@ export async function generateReport({ cfg, windows }) {
         const g = seriesPerChart.find((x) => x.f === f && x.label === label);
         const title = `Alpha F${f} · ${label}`;
         const subtitle = `from ${fDate(from)} to ${fDate(date)} · basis points, ${house} minus each AFP`;
-        const img = g ? await alphaImage(Plotly, { series: g.series, house, cfg, title, subtitle }) : null;
+        const img = g ? await alphaImage(Plotly, { series: g.series, house, cfg, title, subtitle, fund: f }) : null;
         if (img) {
           // 'FAST' = Flate: jsPDF stores the PNG uncompressed unless asked.
           doc.addImage(img, 'PNG', M, y, imgWidth, imgHeight, undefined, 'FAST');
